@@ -1,6 +1,6 @@
 import React from "react";
 import ApiExplorer from "../ApiExplorer.jsx";
-import { PageBody, PageHeader } from "../PageHeader.jsx";
+import { PageBody, PageHeader } from "../components/layout/PageHeader";
 
 export default function ApiPage() {
   return (

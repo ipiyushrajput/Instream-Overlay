@@ -1,0 +1,159 @@
+# TV Plus STUDIO under ${TVPS_BASE_PATH} — the locations only, to be included inside a
+# `server { }` block. Same layout as Rebuffer-Analyzer's streamlens-locations template:
+#
+#   deploy/install.sh renders it to /etc/nginx/snippets/tvpstudio.conf, and the site on :8070
+#   (deploy/tvpstudio-frontend.nginx.conf) includes it. On a host whose own site already
+#   owns `/`, add the same include line inside that site's server block (--snippet-only).
+#
+# ${TVPS_BACKEND}  the backend as host:port — 127.0.0.1:8030 on the same machine.
+# ${TVPS_WEBROOT}  the directory holding the bundle in ${TVPS_BASE_PATH}/.
+#
+# The backend serves /api, /ws, /hls, /manifest, /rendition, /segment and /uploads with no
+# prefix; each proxy_pass below names the backend path, so nginx strips ${TVPS_BASE_PATH}.
+# Ports 8001 (Metanalyser), 8010 and 8080 (StreamLens) belong to other apps and are not used.
+#
+# LOGIN: there is none yet. Until the Self-Serve login is integrated, access is restricted at
+# the load balancer (office/VPN CIDRs). When it lands, add an `auth_request` to every location
+# below except ${TVPS_BASE_PATH}/healthz — the StreamLens template shows the exact shape.
+
+# Redirects carry a path only: behind a load balancer that terminates HTTPS, the scheme and
+# port nginx sees are not the ones the browser used.
+location = ${TVPS_BASE_PATH} {
+    absolute_redirect off;
+    return 301 ${TVPS_BASE_PATH}/;
+}
+
+# Liveness of the frontend itself, answered by nginx: what the load balancer checks. It
+# reports nothing but "ok" and never reaches the backend or the database.
+location = ${TVPS_BASE_PATH}/healthz {
+    access_log off;
+    default_type text/plain;
+    return 200 "ok\n";
+}
+
+# The backend's health — database, ffmpeg, ffprobe, disk — as JSON; 503 when degraded.
+location = ${TVPS_BASE_PATH}/health {
+    proxy_pass http://${TVPS_BACKEND}/api/health;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+
+# --- REST API ------------------------------------------------------------------
+location ${TVPS_BASE_PATH}/api/ {
+    proxy_pass http://${TVPS_BACKEND}/api/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix ${TVPS_BASE_PATH};
+
+    # Overlay art is uploaded here; the 1m default rejects a large PNG with a bare 413.
+    client_max_body_size 32m;
+    # An ingest probes every variant of the origin master, which can be slow.
+    proxy_connect_timeout 10s;
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+}
+
+# --- status WebSocket -----------------------------------------------------------
+location = ${TVPS_BASE_PATH}/ws {
+    proxy_pass http://${TVPS_BACKEND}/ws;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # Transcode events can be minutes apart; the 60 s default drops the socket in every lull.
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+}
+
+# --- live playlists ---------------------------------------------------------------
+# Rewritten every few seconds. Buffering or caching one hands the player a playlist whose
+# live edge has already moved, which shows as stalls and levelParsingError. Three prefix
+# locations rather than one regex: a regex location cannot carry a URI in proxy_pass, and
+# the URI is what strips the prefix.
+location ${TVPS_BASE_PATH}/hls/ {
+    proxy_pass http://${TVPS_BACKEND}/hls/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    add_header Cache-Control "no-store" always;
+    add_header Access-Control-Allow-Origin "*" always;
+}
+location ${TVPS_BASE_PATH}/manifest/ {
+    proxy_pass http://${TVPS_BACKEND}/manifest/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    add_header Cache-Control "no-store" always;
+    add_header Access-Control-Allow-Origin "*" always;
+}
+location ${TVPS_BASE_PATH}/rendition/ {
+    proxy_pass http://${TVPS_BACKEND}/rendition/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    add_header Cache-Control "no-store" always;
+    add_header Access-Control-Allow-Origin "*" always;
+}
+
+# --- transcoded overlay segments ---------------------------------------------------
+# A published segment never changes, so it may be cached; they are swept after
+# OVERLAY_SEGMENT_RETENTION, so the browser TTL stays well under that. `expires` emits both
+# Expires and Cache-Control: max-age, so no second Cache-Control is added.
+location ${TVPS_BASE_PATH}/segment/ {
+    proxy_pass http://${TVPS_BACKEND}/segment/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    expires 10m;
+    add_header Access-Control-Allow-Origin "*" always;
+}
+
+# --- uploaded overlay art -------------------------------------------------------------
+location ${TVPS_BASE_PATH}/uploads/ {
+    proxy_pass http://${TVPS_BACKEND}/uploads/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    expires 1h;
+}
+
+# --- the operator console (built SPA) ---------------------------------------------------
+# Client-side routes (/channels, /insights, /channel/<id>, /api-docs) are all index.html.
+location ${TVPS_BASE_PATH}/ {
+    absolute_redirect off;
+    root ${TVPS_WEBROOT};
+    index index.html;
+    try_files $uri $uri/ ${TVPS_BASE_PATH}/index.html;
+
+    # index.html names the hashed bundle, so it must never be cached, or a browser keeps
+    # loading the previous release after a deploy.
+    location = ${TVPS_BASE_PATH}/index.html {
+        add_header Cache-Control "no-store" always;
+    }
+    # Built assets carry a content hash in their name and never change.
+    location ${TVPS_BASE_PATH}/assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable" always;
+        try_files $uri =404;
+    }
+}
