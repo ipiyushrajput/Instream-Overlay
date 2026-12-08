@@ -104,3 +104,21 @@ def test_hevc_and_h264_select_their_own_encoder():
     assert "libx264" in h264 and "libx265" not in h264
     assert "libx265" in hevc
     assert "hvc1" in hevc, "HEVC must be hvc1-tagged to splice cleanly"
+
+
+def test_status_is_judged_where_viewers_are_not_at_the_origin_edge():
+    """The output is held `buffer x segment` behind the origin. Judged at the origin
+    edge, an overlay that viewers are about to see read as "expired" — the console
+    showed EXPIRED beside a timeline saying "appears in 0:01"."""
+    from app import main
+    from app.models import Channel
+    ch = Channel(id="ch", name="c", master_url="http://o/m.m3u8", variants=[])
+    ov = overlay(30, 40)                       # on air 30–40 s
+    origin_edge = BASE + timedelta(seconds=45)  # the origin is already past it
+
+    buffered = main._effective_buffer(ch) * 6
+    viewer_edge = main._output_edge(ch, origin_edge, 6)
+    assert viewer_edge == origin_edge - timedelta(seconds=buffered)
+    assert main._overlay_status(ov, origin_edge) == "expired"      # the old, wrong answer
+    assert main._overlay_status(ov, viewer_edge) != "expired"      # not over for viewers yet
+    assert main._output_edge(ch, None, 6) is None

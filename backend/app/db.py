@@ -65,24 +65,23 @@ _engine: Optional[Engine] = None
 
 
 def init() -> bool:
-    """Create the database (if missing) and tables. Returns True if the DB is
-    usable, False if we should fall back to in-memory only."""
+    """Create the database (if missing) and bring its schema to the latest migration.
+    Returns True if the DB is usable, False if we should fall back to in-memory only.
+
+    The schema is owned by Alembic (backend/alembic), not create_all: create_all adds
+    missing tables but never alters an existing one, so a changed column would silently
+    never reach a deployed database."""
     global _engine
     if not config.DB_ENABLED:
         log.info("DB disabled (DB_ENABLED=0) — running in-memory only")
         return False
     try:
-        # Ensure the database exists.
-        server = create_engine(config.db_url(include_db=False), pool_pre_ping=True)
-        with server.connect() as conn:
-            conn.exec_driver_sql(
-                f"CREATE DATABASE IF NOT EXISTS `{config.DB_NAME}` "
-                "CHARACTER SET utf8mb4")
-            conn.commit()
-        server.dispose()
+        from . import migrate  # alembic is only needed when a database is in use
+        migrate.ensure_database()
         _engine = create_engine(config.db_url(), pool_pre_ping=True, pool_recycle=280)
-        metadata.create_all(_engine)
-        log.info("MySQL ready at %s:%s/%s", config.DB_HOST, config.DB_PORT, config.DB_NAME)
+        revision = migrate.upgrade(_engine)
+        log.info("MySQL ready at %s:%s/%s (schema %s)",
+                 config.DB_HOST, config.DB_PORT, config.DB_NAME, revision)
         return True
     except Exception as exc:  # noqa: BLE001
         log.warning("MySQL unavailable (%s) — falling back to in-memory store", exc)

@@ -179,6 +179,18 @@ def _live_edge_pdt(pl: manifest.MediaPlaylist) -> Optional[datetime]:
     return pdt + timedelta(seconds=pl.segments[-1].duration or 0.0)
 
 
+def _output_edge(ch: Channel, origin_edge: Optional[datetime],
+                 target_duration: Optional[int]) -> Optional[datetime]:
+    """Where viewers are: the origin's live edge less the hold-back.
+
+    Overlay status has to be judged here, not at the origin edge. The output is held
+    `buffer x segment` seconds behind, so at the origin edge an overlay reads as over
+    (and, before injection, as "expired") while viewers have yet to see it."""
+    if origin_edge is None:
+        return None
+    return origin_edge - timedelta(seconds=_effective_buffer(ch) * (target_duration or 6))
+
+
 def _overlay_status(overlay: OverlayEvent, edge: Optional[datetime]) -> str:
     """scheduled -> active -> completed, derived from the live edge."""
     injected = store.injected_count(overlay.id)
@@ -223,8 +235,9 @@ async def lifespan(app: FastAPI):
     # Refuse to start on missing configuration, naming what is absent, rather
     # than failing later inside a driver with an error that does not say why.
     config.require_settings()
-    log.info("starting up: buffer=%d segs, workers=%d, verify_tls=%s, data=%s",
-             config.BUFFER_SEGMENTS, config.MAX_TRANSCODE_WORKERS,
+    log.info("starting up: env=%s public=%s buffer=%d segs, workers=%d, hwaccel=%s, "
+             "verify_tls=%s, data=%s", config.ENV_NAME, config.PUBLIC_BASE_URL,
+             config.BUFFER_SEGMENTS, config.MAX_TRANSCODE_WORKERS, config.HWACCEL,
              config.VERIFY_TLS, config.DATA_DIR)
     db.init()
     store.load_from_db()
@@ -248,8 +261,11 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Instream Overlay", lifespan=lifespan)
+# Behind nginx the UI and API share one origin, so the browser makes no
+# cross-origin calls; this list only matters for the Vite dev server and for
+# calling the backend directly. It comes from the TVPS_ENV row (config.py).
 app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
+    CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["*"],
     allow_headers=["*"], expose_headers=["*"],
 )
 
@@ -398,7 +414,8 @@ async def channel_status(channel_id: str):
         "segment_count": len(pl.segments),
         "overlay_count": len(overlays),
         "active_overlays": sum(1 for o in overlays
-                               if _overlay_status(o, edge) == "active"),
+                               if _overlay_status(o, _output_edge(ch, edge, pl.target_duration))
+                               == "active"),
     }
 
 
@@ -503,7 +520,8 @@ async def list_overlays(channel_id: str):
     edge = None
     if ch.variants:
         try:
-            edge = _live_edge_pdt(await _channel_media(channel_id, ch.variants[0].origin_uri))
+            pl = await _channel_media(channel_id, ch.variants[0].origin_uri)
+            edge = _output_edge(ch, _live_edge_pdt(pl), pl.target_duration)
         except Exception:  # noqa: BLE001
             edge = None
     out = []
@@ -937,6 +955,16 @@ def _prune_origin_cache() -> None:
             _origin_locks.pop(url, None)
 
 
+def segment_path(channel_id: str, variant_index: int, overlay_id: str, seq: int) -> str:
+    """Where a player fetches an overlaid segment.
+
+    A path rather than an absolute URL, so the player stays on whichever origin
+    served it the playlist. It carries PUBLIC_BASE_URL's path ("/tvpstudio"
+    behind nginx): a bare "/segment/..." would resolve to the host root, outside
+    the prefix the load balancer routes here, and 404."""
+    return f"{config.PUBLIC_PATH}/segment/{channel_id}/{variant_index}/{overlay_id}/{seq}.ts"
+
+
 @app.get("/manifest/{channel_id}/{session_id}/{variant_index}.m3u8")
 async def serve_child(channel_id: str, session_id: str, variant_index: int):
     ch = store.get_channel(channel_id)
@@ -981,7 +1009,7 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
                                             ov.id if ready else None)
         if decided is not None:
             store.mark_injected(decided, seg.seq)
-            rel = f"/segment/{channel_id}/{variant_index}/{decided}/{seg.seq}.ts"
+            rel = segment_path(channel_id, variant_index, decided, seg.seq)
             return ("overlay", rel, decided)
         _log_skip(channel_id, ov.id, seg.seq, nready, len(ch.variants))
         return ("origin", seg.uri, None)
@@ -1104,5 +1132,6 @@ async def health(response: Response):
         "checks": checks,
         "channels": len(store.list_channels()),
         "transcodes_tracked": pool.tracked(),
+        "env": config.ENV_NAME,
         "public_base_url": config.PUBLIC_BASE_URL,
     }
