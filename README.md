@@ -1,105 +1,91 @@
-# Instream Overlay
+# TV Plus STUDIO — Instream Overlay
 
-A Transmit.Live-style system that burns **in-stream overlays** (L-band, lower
-third, banner, full-frame sponsor graphics) into a **live HLS stream** *without
-transcoding the whole stream*. Only the segments inside an operator-selected
-overlay window get transcoded; every other segment is served straight from the
-origin via its absolute URL. Our server mirrors the master + child manifests and
-splices the overlaid segments in between `#EXT-X-DISCONTINUITY` markers,
-preserving `#EXT-X-PROGRAM-DATE-TIME`, durations and sequence numbers so playback
-stays smooth as the overlay "pops in and out".
+A Transmit.Live-style system that burns **in-stream overlays** (L-band, top band, bottom band,
+PIP) into a **live HLS stream** *without transcoding the whole stream*. Only the segments inside
+an operator-selected overlay window get transcoded; every other segment is served straight from
+the origin via its absolute URL. The server mirrors the master + child manifests and splices
+the overlaid segments in between `#EXT-X-DISCONTINUITY` markers, preserving
+`#EXT-X-PROGRAM-DATE-TIME`, durations and sequence numbers so playback stays smooth as the
+overlay "pops in and out".
 
-See [`docs/research/transmit-live.md`](docs/research/transmit-live.md) for the
-research this is modeled on and [`docs/architecture.md`](docs/architecture.md)
-for how it works.
+See [`docs/research/transmit-live.md`](docs/research/transmit-live.md) for the research this is
+modeled on and [`docs/architecture.md`](docs/architecture.md) for how it works.
+
+## Documentation
+
+| Document | For |
+|---|---|
+| [`SETUP.md`](SETUP.md) | Running it on your own machine — Ubuntu and Windows |
+| [`docs/PRODUCTION_DEPLOYMENT.md`](docs/PRODUCTION_DEPLOYMENT.md) | Deploying dev / stg / prd on EC2 behind an ALB: install, upgrade, rollback, operations |
+| [`docs/INFRA_REQUEST.md`](docs/INFRA_REQUEST.md) | What the infrastructure team provisions: ports, paths, security groups, ALB, RDS |
 
 ## What's here
 
 ```
-backend/    FastAPI server: ingest + manifest mirror/rewrite + ffmpeg overlay
-            transcode pool + overlaid-segment cache/serving + status websocket
-frontend/   React + Vite + hls.js operator console (player, overlay controls)
+backend/    FastAPI server: ingest + manifest mirror/rewrite + ffmpeg overlay transcode pool
+            + overlaid-segment serving + status websocket; Alembic migrations
+frontend/   React + Vite + hls.js operator console, on Rebuffer-Analyzer's Signal Clarity
+            design system (Tailwind theme + shared UI kit); nginx locations template
+deploy/     prereqs-ubuntu.sh, install.sh, systemd unit, nginx site, backup.sh, setup-windows.ps1
 tools/      gen_origin.py — local multi-variant LIVE HLS origin simulator
-deploy/     setup-ubuntu.sh, setup-windows.ps1, systemd unit, nginx config
-docs/       research + architecture
+docs/       deployment, infrastructure request, research, architecture
+.githooks/  pre-commit (secret scan) and commit-msg — enable with git config core.hooksPath .githooks
 ```
 
-## Requirements
+## Environments and URLs
 
-- `ffmpeg` / `ffprobe` on PATH
-- Python 3.11+
-- Node 18+ (Vite 5)
-- MySQL 8 — optional, `DB_ENABLED=0` runs in memory
+Everything is served under **`/tvpstudio/`**, the same way in every environment:
 
-## Quick start
+| `TVPS_ENV` | Console |
+|---|---|
+| `local` | `http://127.0.0.1:5173/tvpstudio/` (`npm run dev`) |
+| `dev` | `https://tvplus-self-serve-dev.samsungcloud.tv/tvpstudio/` |
+| `stg`, `prd` | domains to be issued — set `TVPS_PUBLIC_ORIGIN` until then |
 
-**[`SETUP.md`](SETUP.md) has the full Ubuntu and Windows instructions**,
-including production deployment with systemd + nginx. The short version:
+On a server, nginx listens on **8070** (what the load balancer targets) and forwards
+`/tvpstudio/api`, `/tvpstudio/ws`, `/tvpstudio/hls` … to the backend on **127.0.0.1:8030**,
+stripping the prefix. The backend's own routes (below) are unprefixed.
+
+## Quick start (local)
 
 ```bash
-# Ubuntu — installs system packages, the venv and the frontend build
-bash deploy/setup-ubuntu.sh
+cp backend/.env.example backend/.env          # set DB_PASS, or DB_ENABLED=0
+cd backend && python3.12 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8030
+# in another terminal
+cd frontend && npm install && npm run dev     # → http://127.0.0.1:5173/tvpstudio/
+python3 tools/gen_origin.py --port 8100       # optional local origin (use OVERLAY_BUFFER_SEGMENTS=2)
 ```
 
-```powershell
-# Windows
-powershell -ExecutionPolicy Bypass -File deploy\setup-windows.ps1
-```
+Windows commands, MySQL, and opening it from another machine are in [`SETUP.md`](SETUP.md).
 
-Then set `DB_PASS` and `PUBLIC_BASE_URL` in `backend/.env` (copied from
-`.env.example`; the backend refuses to start without `DB_PASS` unless
-`DB_ENABLED=0`) and run the pieces:
-
-```bash
-# Ubuntu
-python3 tools/gen_origin.py --port 8100                    # 1) local origin
-cd backend && .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000   # 2)
-cd frontend && npm run dev                                 # 3) console
-```
-
-```powershell
-# Windows
-python tools\gen_origin.py --port 8100
-cd backend; .venv\Scripts\uvicorn.exe app.main:app --host 0.0.0.0 --port 8000
-cd frontend; npm run dev
-```
-
-Then open the operator console at **http://127.0.0.1:5173**. Click **Ingest**,
-then upload an overlay PNG and **Schedule overlay**.
-
-> Against the local simulator, add `OVERLAY_BUFFER_SEGMENTS=2`: the simulator's
-> live window is only 6 segments deep and the default hold-back of 6 consumes all
-> of it, leaving an output manifest with no segments.
-
-In production the frontend is built (`npm run build`) and served by nginx, not
-by `npm run dev` — see [`SETUP.md`](SETUP.md#production-deployment-on-ubuntu).
-`VITE_API_BASE` is baked into the bundle at build time and must be a URL the
-browser can reach.
+**Server:** `sudo deploy/prereqs-ubuntu.sh && sudo deploy/install.sh` — see
+[`docs/PRODUCTION_DEPLOYMENT.md`](docs/PRODUCTION_DEPLOYMENT.md).
 
 ### Tests
 
 ```bash
-cd backend && .venv/bin/pip install -r requirements-dev.txt && .venv/bin/pytest -q
+cd backend && .venv/bin/pytest -q             # no database or ffmpeg needed
+cd frontend && npm run build                  # typecheck + build for /tvpstudio/
 ```
 
-No database or ffmpeg needed.
+CI (`.github/workflows/ci.yml`) also migrates a real MySQL 8 and checks the deploy scripts and
+the rendered nginx configuration.
 
 ### Use a real origin
 
-Point the console (or `POST /api/ingest`) at any live HLS master, e.g. your
-CloudFront URL:
+Point the console (or `POST /tvpstudio/api/ingest`) at any live HLS master:
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/ingest \
+curl -X POST http://127.0.0.1:5173/tvpstudio/api/ingest \
   -H 'Content-Type: application/json' \
   -d '{"master_url":"https://your-cdn.example.com/Stream.m3u8","name":"live"}'
 ```
 
-> Note: a sandboxed/blocked network can't reach external origins, so end-to-end
-> testing in such an environment uses the local simulator. On your own machine,
-> point it at the real CloudFront/transmit URL.
-
 ## Key API
+
+Backend routes. Behind nginx (and the Vite proxy) every one is reached under
+`/tvpstudio`, e.g. `/tvpstudio/api/channels`, `/tvpstudio/hls/{cid}/master.m3u8`.
 
 | Method | Path | Purpose |
 |--------|------|---------|
@@ -111,7 +97,7 @@ curl -X POST http://127.0.0.1:8000/api/ingest \
 | DELETE | `/api/channels/{cid}` | **stop ingestion** — drops channel, overlays, timelines |
 | GET  | `/hls/{cid}/master.m3u8` | our mirrored master (play this) |
 | GET  | `/manifest/{cid}/{sess}/{v}.m3u8` | child manifest w/ overlay injection |
-| GET  | `/segment/{cid}/{v}/{ov}/{seq}.ts` | a transcoded overlay segment (referenced **relatively**) |
+| GET  | `/segment/{cid}/{v}/{ov}/{seq}.ts` | a transcoded overlay segment (referenced by path, prefix included) |
 | POST | `/api/overlays/upload` | upload an overlay image |
 | POST | `/api/overlays` | schedule overlay by absolute PDT window |
 | POST | `/api/overlays/relative` | schedule overlay N seconds ahead (clamped to `min_lead_seconds`) |
@@ -130,7 +116,7 @@ segment at a given Media Sequence Number is immutable. The live edge **waits**
 for an overlay transcode to be ready before publishing that segment (rather than
 publishing origin and swapping later), and `EXT-X-DISCONTINUITY-SEQUENCE` is
 incremented as discontinuities scroll out, per RFC 8216. Overlay segments are
-referenced with **relative** URLs (`/segment/…`); origin segments keep their
+referenced by path, prefix included (`/tvpstudio/segment/…`); origin segments keep their
 absolute origin URLs. This is what eliminates the `levelParsingError` /
 buffering you get when a manifest mutates already-published segments.
 
@@ -144,11 +130,16 @@ gitignored and must never be committed.
 
 | Var | Default | Meaning |
 |-----|---------|---------|
-| `PUBLIC_BASE_URL` | `http://127.0.0.1:8000` | the address a **viewer** reaches; every manifest/segment URL is built from it |
+| `TVPS_ENV` | `local` | `local` \| `dev` \| `stg` \| `prd` — picks the origin and CORS from the table in `config.py`; an unknown name refuses to start |
+| `TVPS_PUBLIC_ORIGIN` | from `TVPS_ENV` | override the environment's origin (required for stg/prd until their domains are added) |
+| `TVPS_BASE_PATH` | `/tvpstudio` | the path everything is served under behind nginx |
+| `TVPS_HOST` / `TVPS_PORT` | `127.0.0.1` / `8030` | where uvicorn binds |
+| `TVPS_CORS_ORIGINS` | from `TVPS_ENV` | comma-separated override |
+| `PUBLIC_BASE_URL` | origin + base path | the address a **viewer** reaches; every manifest/segment URL is built from it. Set only to bypass nginx and the prefix |
 | `OVERLAY_BUFFER_SEGMENTS` | `6` | how far behind live we hold the output (the transcode headroom). **Must stay below the origin's window depth** — at or above it, the hold-back consumes the whole window and the output manifest comes back empty |
 | `OVERLAY_HEVC_EXTRA_BUFFER` | `3` | extra hold-back when the origin is HEVC (libx265 is heavier) |
 | `OVERLAY_MAX_WORKERS` | `6` | concurrent ffmpeg transcodes; enough to run all variants of a segment in parallel |
-| `OVERLAY_HWACCEL` | `qsv` | `none` \| `qsv` \| `nvenc`; a failed hardware encode retries in software |
+| `OVERLAY_HWACCEL` | `none` | `none` \| `qsv` \| `nvenc`; a failed hardware encode retries in software. Servers have no Quick Sync — keep `none` there |
 | `OVERLAY_ENCODER_PRESET` | `ultrafast` | x264/x265 preset for the squeezed overlay segments |
 | `OVERLAY_ENCODER_CRF` | `28` | encode quality for overlay segments |
 | `OVERLAY_ENCODER_THREADS` | `1` | per-encode thread cap (`0` = let ffmpeg choose) |
@@ -168,14 +159,15 @@ gitignored and must never be committed.
 ## Database (MySQL)
 
 Channels and overlays are persisted to MySQL so registered channels survive
-restarts. The database (`instream_overlay`) and its tables are created
-automatically on first run, so a user granted `ALL PRIVILEGES ON
-instream_overlay.*` is enough. If MySQL is unreachable the backend logs a
-warning and continues in-memory.
+restarts. The database is created if missing and its schema is migrated by
+**Alembic** at startup (`python -m app.migrate` runs the same thing from
+`deploy/install.sh`), so a user granted `ALL PRIVILEGES ON <db>.*` is enough. A
+database created by an older build is stamped at the baseline and kept. If MySQL
+is unreachable the backend logs a warning and continues in-memory.
 
 > On Ubuntu, `root@localhost` authenticates over the unix socket rather than
 > with a password, so the backend cannot log in as root over TCP. Create a
-> dedicated user — see [`SETUP.md`](SETUP.md#3-mysql).
+> dedicated user — see [`SETUP.md`](SETUP.md#3-mysql-optional).
 
 The four overlay types are **L-band**,
 **top_band**, **bottom_band**, and **pip**, each rendered as an animated
@@ -185,8 +177,8 @@ shows in the freed area), encoded to match the origin codec (HEVC or H.264).
 ## Debugging "my overlay isn't showing"
 
 The backend logs each step under the `overlay.*` loggers — to the uvicorn
-console **and** to a rotating file at **`logs/backend.log`** (repo root; override
-with `OVERLAY_LOG_DIR`). uvicorn's own request/error logs are captured there too.
+console **and** to a rotating file at **`logs/backend.log`** (repo root; on a server
+`/var/log/tvpstudio/backend.log`; override with `OVERLAY_LOG_DIR`). uvicorn's own request/error logs are captured there too.
 Watch for:
 
 - `ingested channel=… variants=N` and per-variant codec/profile/level.
@@ -204,7 +196,7 @@ There's also a JSON **debug endpoint** that shows, for each origin segment, its
 PDT, which overlay covers it, and its transcode status + any error:
 
 ```bash
-curl "http://127.0.0.1:8000/api/channels/<channel_id>/debug?variant_index=0" | jq
+curl "http://127.0.0.1:5173/tvpstudio/api/channels/<channel_id>/debug?variant_index=0" | jq
 ```
 
 Note: because we hold the output `OVERLAY_BUFFER_SEGMENTS` behind the live edge,
