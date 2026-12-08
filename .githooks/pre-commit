@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Runs before every commit once hooks are enabled (git config core.hooksPath .githooks):
+# refuses a staged .env, or any secret value from backend/.env appearing in staged content.
+exec "$(git rev-parse --show-toplevel)/.githooks/secret-scan"

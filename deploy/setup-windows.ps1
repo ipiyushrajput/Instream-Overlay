@@ -66,10 +66,9 @@ if (Test-Path "package-lock.json") {
 } else { npm install }
 
 Say "Building the frontend"
-# VITE_API_BASE is baked in at build time, so it must be a URL a BROWSER can
-# reach — set it before running this if the browser is not on this machine.
-$base = if ($env:VITE_API_BASE) { $env:VITE_API_BASE } else { "<unset, falling back to the default in src/api.js>" }
-Write-Host "   VITE_API_BASE=$base"
+# Built for /tvpstudio/ (the same path as the servers). With no VITE_API_BASE the page
+# calls /tvpstudio/api on whatever origin served it: `npm run preview` (port 8070) and
+# `npm run dev` (5173) proxy that to the backend on 8030, as nginx does on Linux.
 npm run build
 Pop-Location
 
@@ -79,11 +78,11 @@ Write-Host @"
 Next:
   1. Set the MySQL password in $Backend\.env (DB_PASS=...), or DB_ENABLED=0
      to run without MySQL.
-  2. Set PUBLIC_BASE_URL in that file to the URL viewers reach this server on.
+  2. Leave TVPS_ENV=local for this machine.
   3. Start it:
        cd $Backend
-       .venv\Scripts\uvicorn.exe app.main:app --host 0.0.0.0 --port 8000
-  4. Check it:  curl.exe -s http://127.0.0.1:8000/api/health
+       .venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8030
+  4. Check it:  curl.exe -s http://127.0.0.1:8030/api/health
 
 Full instructions: $RepoRoot\SETUP.md
 "@
