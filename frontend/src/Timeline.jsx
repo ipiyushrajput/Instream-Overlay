@@ -17,6 +17,13 @@ function fmtDur(s) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 const clampPos = (p) => Math.max(0, Math.min(100, p));
+// Label position on the axis: lane 0 or 1; centred, or pinned to an edge near the ends.
+function markStyle(p, lane) {
+  const top = lane ? 20 : 0;
+  if (p < 15) return { left: `${Math.max(0, p)}%`, top, transform: "none" };
+  if (p > 85) return { right: `${Math.max(0, 100 - p)}%`, top, transform: "none" };
+  return { left: `${p}%`, top, transform: "translateX(-50%)" };
+}
 
 export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, overlays = [], adBreaks = [] }) {
   const phRef = useRef({ val: null, at: 0 });
@@ -68,7 +75,19 @@ export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, 
   const ads = adBreaks.map((b) => ({ ...b, s: parse(b.start), e: parse(b.end) ?? right }))
     .filter((b) => b.s != null && b.e > left && b.s < right);
   const inAd = ads.find((b) => phNow >= b.s && phNow < b.e);
-  const lbl = (t) => Math.max(5, Math.min(95, pos(t)));
+
+  // Overlays can stack (a logo over a band), so overlapping blocks get their own
+  // row instead of drawing over each other: greedy interval packing, at most 3 rows.
+  const laneEnd = [];
+  const lanes = new Map();
+  for (const o of upcoming) {
+    let l = laneEnd.findIndex((e) => e <= o.s);
+    if (l < 0) { l = laneEnd.length; laneEnd.push(o.e); } else laneEnd[l] = o.e;
+    lanes.set(o.id, Math.min(l, 2));
+  }
+  const nLanes = Math.max(1, Math.min(3, laneEnd.length));
+  const laneH = nLanes === 1 ? 24 : Math.floor(40 / nLanes);
+  const laneTop = (l) => (nLanes === 1 ? 26 : 18 + l * (laneH + 2));
 
   const behindLive = liveNow != null ? Math.max(0, (liveNow - phNow) / 1000) : null;
   let cd = null;
@@ -108,8 +127,10 @@ export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, 
             const active = phNow >= o.s && phNow < o.e;
             return (
               <div key={o.id} className={`tl-ev ${active ? "tl-ev-on" : ""}`}
-                   style={{ left: `${pos(o.s)}%`, width: `${Math.max(2, pos(o.e) - pos(o.s))}%` }}>
-                <span>{o.overlay_type.replace("_", " ")}</span>
+                   title={`${o.overlay_type.replace("_", " ")} · ${fmtClock(o.s)} – ${fmtClock(o.e)}`}
+                   style={{ left: `${pos(o.s)}%`, width: `${Math.max(2, pos(o.e) - pos(o.s))}%`,
+                            top: laneTop(lanes.get(o.id) || 0), height: laneH }}>
+                {laneH >= 12 && <span>{o.overlay_type.replace("_", " ")}</span>}
               </div>
             );
           })}
@@ -120,17 +141,17 @@ export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, 
           <div className="tl-play" style={{ left: `${pos(phNow)}%` }} />
         </div>
 
+        {/* Two lanes so labels can never draw over each other: the playhead on top,
+            the next overlay below. Near either end a label aligns to that edge
+            instead of centring, so it never spills out of the card. */}
         <div className="tl-axis">
-          <span className="tl-mark font-mono tabular-nums text-ink" style={{ left: `${lbl(phNow)}%` }}>
+          <span className="tl-mark font-mono tabular-nums text-ink" style={markStyle(pos(phNow), 0)}>
             now {fmtClock(phNow)}
             {cd?.kind === "onair" && <span className="text-pink-600"> · ON AIR {fmtDur(cd.secs)} left</span>}
           </span>
           {next && cd?.kind === "upcoming" &&
-            <span className={`tl-mark ${cd.kind === "upcoming" ? "text-clean-600" : "text-pink-600"}`}
-                  style={{ left: `${lbl((next.s + next.e) / 2)}%` }}>
-              {cd.kind === "upcoming"
-                ? `${next.overlay_type.replace("_", " ")} appears in ${fmtDur(cd.secs)}`
-                : `ON AIR · ${fmtDur(cd.secs)} left`}
+            <span className="tl-mark text-clean-600" style={markStyle(pos((next.s + next.e) / 2), 1)}>
+              {next.overlay_type.replace("_", " ")} appears in {fmtDur(cd.secs)}
             </span>}
         </div>
 

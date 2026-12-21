@@ -162,16 +162,16 @@ export default function ChannelConsole() {
 
         {status && (
           <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-            <MetricTile label="Live edge" value={fmt(status.live_edge_pdt)} />
+            <ClockTile label="Live edge" iso={status.live_edge_pdt} />
             <MetricTile label="Buffer" value={status.buffer_segments} suffix="seg" />
             <MetricTile label="Min lead" value={status.min_lead_seconds} suffix="s" />
             <MetricTile label="Window" value={status.segment_count} suffix="seg" />
             <MetricTile label="Active overlays" value={status.active_overlays}
                         tone={status.active_overlays ? "clean" : "default"} />
-            <MetricTile label={status.in_ad_break ? "In ad break" : "Next ad break"}
-                        value={status.in_ad_break ? (status.ad_break?.end ? `until ${fmt(status.ad_break.end)}` : "open")
-                               : (status.next_ad_break ? fmt(status.next_ad_break.start) : "—")}
-                        tone={status.in_ad_break ? "pink" : "default"} />
+<ClockTile label={status.in_ad_break ? (status.ad_break?.end ? "In ad break · until" : "In ad break") : "Next ad break"}
+                       iso={status.in_ad_break ? status.ad_break?.end : status.next_ad_break?.start}
+                       fallback={status.in_ad_break ? "open" : "—"}
+                       tone={status.in_ad_break ? "pink" : "default"} />
           </div>
         )}
 
@@ -265,4 +265,13 @@ function OverlayNotes({ o }) {
       )}
     </div>
   );
+}
+
+/** A metric tile for a clock time: the digits at the normal metric size, AM/PM as a
+ *  small suffix like the units on the other tiles, so it fits on one line. */
+function ClockTile({ label, iso, fallback = "—", tone = "default" }) {
+  if (!iso) return <MetricTile label={label} value={fallback} tone={tone} />;
+  const parts = new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+    .split(" ");
+  return <MetricTile label={label} value={parts[0]} suffix={parts.slice(1).join(" ") || undefined} tone={tone} />;
 }

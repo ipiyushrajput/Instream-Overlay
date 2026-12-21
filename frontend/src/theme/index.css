@@ -278,10 +278,10 @@ body {
     box-shadow: 0 0 0 4px rgba(11, 16, 32, 0.1);
   }
   .tl-axis {
-    @apply relative mt-2 h-5;
+    @apply relative mt-2 h-10;
   }
   .tl-mark {
-    @apply absolute -translate-x-1/2 whitespace-nowrap text-[11px] font-semibold;
+    @apply absolute whitespace-nowrap text-[11px] font-semibold leading-4;
   }
 }
 
