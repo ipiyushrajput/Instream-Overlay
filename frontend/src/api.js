@@ -78,6 +78,14 @@ export const api = {
   scheduleWindow: (id) => req("GET", `/api/channels/${id}/schedule-window`),
   segmentThumbUrl: (id, seq) => `${API_BASE}/api/channels/${id}/segments/${seq}/thumb.jpg`,
 
+  // automation + ad breaks
+  listRules: (id) => req("GET", `/api/channels/${id}/rules`),
+  createRule: (id, body) => req("POST", `/api/channels/${id}/rules`, body),
+  updateRule: (ruleId, patch) => req("PUT", `/api/rules/${ruleId}`, patch),
+  deleteRule: (ruleId) => req("DELETE", `/api/rules/${ruleId}`),
+  ruleOccurrences: (ruleId) => req("GET", `/api/rules/${ruleId}/occurrences`),
+  adBreaks: (id, hours = 24) => req("GET", `/api/channels/${id}/ad-breaks?hours=${hours}`),
+
   // overlay library
   overlayTypes: () => req("GET", "/api/overlay-types"),
   listAssets: (type) => req("GET", type ? `/api/assets?overlay_type=${encodeURIComponent(type)}` : "/api/assets"),

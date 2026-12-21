@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime
 
 from . import db
-from .models import Channel, OverlayEvent
+from .models import Channel, OverlayEvent, OverlayRule
 
 log = logging.getLogger("overlay.store")
 
@@ -40,6 +40,7 @@ class Store:
         self._comps: dict[str, tuple] = {}
         self._sessions: list[dict] = []       # viewer sessions (master hits)
         self._deliveries: dict[str, dict] = {}  # overlay_id -> delivery record
+        self._rules: dict[str, OverlayRule] = {}  # automation rules
 
     def load_from_db(self) -> None:
         """Hydrate the in-memory store from MySQL on startup."""
@@ -55,6 +56,12 @@ class Store:
                 self._overlays[ov.id] = ov
             except Exception as exc:  # noqa: BLE001
                 log.warning("skip bad overlay row: %s", exc)
+        for data in db.load_rules():
+            try:
+                r = OverlayRule.model_validate(data)
+                self._rules[r.id] = r
+            except Exception as exc:  # noqa: BLE001
+                log.warning("skip bad rule row: %s", exc)
         self._sessions = db.load_sessions()
         for d in db.load_deliveries():
             self._deliveries[d["overlay_id"]] = d
@@ -117,8 +124,32 @@ class Store:
                 self._deliveries.pop(oid, None)
             self._sessions = [s for s in self._sessions if s.get("channel_id") != channel_id]
             self._seq_overlay.pop(channel_id, None)
+            rule_ids = [r.id for r in self._rules.values() if r.channel_id == channel_id]
+            for rid in rule_ids:
+                self._rules.pop(rid, None)
+        for rid in rule_ids:
+            db.delete_rule(rid)
         db.delete_channel(channel_id)
         db.delete_channel_sessions(channel_id)
+        return existed
+
+    # automation rules
+    def add_rule(self, rule: OverlayRule) -> OverlayRule:
+        with self._lock:
+            self._rules[rule.id] = rule
+        db.upsert_rule(rule)
+        return rule
+
+    def get_rule(self, rule_id: str) -> OverlayRule | None:
+        return self._rules.get(rule_id)
+
+    def rules_for_channel(self, channel_id: str) -> list[OverlayRule]:
+        return [r for r in self._rules.values() if r.channel_id == channel_id]
+
+    def delete_rule(self, rule_id: str) -> bool:
+        with self._lock:
+            existed = self._rules.pop(rule_id, None) is not None
+        db.delete_rule(rule_id)
         return existed
 
     # overlays

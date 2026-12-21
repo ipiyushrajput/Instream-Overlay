@@ -19,13 +19,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi import Response
 from fastapi.responses import FileResponse, PlainTextResponse
 
-from . import config, db, manifest, retention
+from . import adpolicy, automation, config, db, manifest, retention
+from .adbreaks import AdBreak, BreakTracker
 from .codecs import Layer, SQUEEZE_TYPES, layer_order, video_params_from_variant
 from .library import (MAX_UPLOAD_BYTES, TYPES, LibraryError, TypeSpec, library,
                       render_preview, validate_and_store)
 from .models import (Channel, CreateOverlayRelativeRequest, CreateOverlayRequest,
-                     IngestRequest, OverlayEvent, UpdateChannelRequest,
-                     UpdateOverlayRequest, VariantInfo)
+                     IngestRequest, OverlayEvent, OverlayRule, RuleRequest,
+                     UpdateChannelRequest, UpdateOverlayRequest, VariantInfo)
 from .store import new_id, store
 from .timeline import VariantTimeline
 from .transcode import variant_video_params
@@ -80,6 +81,29 @@ def _reconstruct_seg_url(template: str, seq: int) -> Optional[str]:
         return None
     width = len(m.group(1))
     return template[:m.start(1)] + str(seq).zfill(width) + m.group(2)
+
+
+# Per-channel ad breaks, read from variant 0's playlist markers.
+_trackers: dict[str, BreakTracker] = {}
+
+
+def _tracker(channel_id: str) -> BreakTracker:
+    t = _trackers.get(channel_id)
+    if t is None:
+        t = _trackers[channel_id] = BreakTracker(channel_id)
+        # Breaks seen before a restart, so one in progress is still known.
+        since = datetime.now(timezone.utc) - timedelta(hours=2)
+        for row in db.load_ad_breaks(channel_id, since=since):
+            start = _parse_pdt(row["start"])
+            if start is None:
+                continue
+            t.breaks.append(AdBreak(id=row["id"], start=start, end=_parse_pdt(row["end"]),
+                                    source=row["source"] or "",
+                                    planned_duration=row["planned_duration"],
+                                    closed_by=row["closed_by"], max_open=t.max_open))
+        t.breaks.sort(key=lambda b: b.start)
+        t._n = len(t.breaks)
+    return t
 
 
 def _drop_timelines(channel_id: str) -> None:
@@ -200,6 +224,8 @@ def _overlay_status(overlay: OverlayEvent, edge: Optional[datetime]) -> str:
     injected = store.injected_count(overlay.id)
     if edge is None:
         return "scheduled"
+    if overlay.outcome == "dropped":
+        return "dropped"
     if edge < overlay.start_pdt:
         return "scheduled"
     if edge < overlay.end_pdt:
@@ -374,6 +400,10 @@ async def update_channel(channel_id: str, req: UpdateChannelRequest):
         raise HTTPException(404, "channel not found")
     if req.name is not None:
         ch.name = req.name
+    if req.protect_ad_breaks is not None:
+        ch.protect_ad_breaks = req.protect_ad_breaks
+    if req.ad_guard_seconds is not None:
+        ch.ad_guard_seconds = float(req.ad_guard_seconds)
     if req.master_url is not None and req.master_url != ch.master_url:
         # Re-probe the variants from the new origin and reset timelines.
         try:
@@ -386,6 +416,7 @@ async def update_channel(channel_id: str, req: UpdateChannelRequest):
         ch.master_other_lines = other
         ch.renditions = renditions
         _drop_timelines(channel_id)
+        _trackers.pop(channel_id, None)
     store.update_channel(ch)
     log.info("updated channel=%s name=%s", channel_id, ch.name)
     return ch
@@ -403,7 +434,16 @@ async def channel_status(channel_id: str):
     window = await _schedule_window(ch)
     lead = (datetime.fromisoformat(window["earliest_start_pdt"])
             - datetime.fromisoformat(window["output_edge_pdt"])).total_seconds()
+    tracker = _tracker(channel_id)
+    out_edge = datetime.fromisoformat(window["output_edge_pdt"])
+    on_air_break = tracker.covering(out_edge)
+    upcoming = [b for b in tracker.breaks if b.start > out_edge]
     return {
+        "protect_ad_breaks": ch.protect_ad_breaks,
+        "ad_guard_seconds": ch.ad_guard_seconds,
+        "in_ad_break": on_air_break is not None,
+        "ad_break": on_air_break.to_dict() if on_air_break else None,
+        "next_ad_break": upcoming[0].to_dict() if upcoming else None,
         "channel_id": channel_id,
         "name": ch.name,
         "status": ch.status,
@@ -489,6 +529,11 @@ async def delete_asset(asset_id: str):
     if using:
         raise HTTPException(409, f"{len(using)} scheduled overlay(s) still use this image; "
                                  "delete or change them first")
+    rules = [r for ch in store.list_channels() for r in store.rules_for_channel(ch.id)
+             if r.asset_id == asset_id]
+    if rules:
+        raise HTTPException(409, f"automation rule \"{rules[0].name}\" uses this image; "
+                                 "change or delete the rule first")
     try:
         library.delete(asset_id)
     except LibraryError as exc:
@@ -757,6 +802,7 @@ async def create_overlay(req: CreateOverlayRequest):
              overlay.id, overlay.channel_id, overlay.overlay_type.value,
              overlay.start_pdt.isoformat(), overlay.end_pdt.isoformat(), filename)
     await _broadcast({"type": "overlay_created", "overlay": overlay.model_dump(mode="json")})
+    await _run_ad_policy(ch, window)   # a known break delays it right away
     return overlay
 
 
@@ -788,6 +834,7 @@ async def create_overlay_relative(req: CreateOverlayRelativeRequest):
              output_edge.isoformat(), overlay.start_pdt.isoformat(),
              overlay.end_pdt.isoformat())
     await _broadcast({"type": "overlay_created", "overlay": overlay.model_dump(mode="json")})
+    await _run_ad_policy(ch, window)
     return overlay
 
 
@@ -819,12 +866,21 @@ async def update_overlay(overlay_id: str, req: UpdateOverlayRequest):
         o.options = dict(req.options)
     if req.enabled is not None:
         o.enabled = req.enabled
+    if (start, end) != (o.start_pdt, o.end_pdt):
+        o.history.append({"at": datetime.now(timezone.utc).isoformat(), "event": "edited",
+                          "reason": "changed by an operator",
+                          "from": o.start_pdt.isoformat(timespec="seconds"),
+                          "to": start.isoformat(timespec="seconds")})
+        # The operator's new time is what any ad-break delay now counts from.
+        o.requested_start = None
+        o.requested_seconds = None
     o.start_pdt, o.end_pdt = start, end
     o.rev += 1
     store.add_overlay(o)
     log.info("overlay updated id=%s rev=%d window=%s..%s", o.id, o.rev,
              start.isoformat(), end.isoformat())
     await _broadcast({"type": "overlay_updated", "overlay": o.model_dump(mode="json")})
+    await _run_ad_policy(ch, window)
     return o
 
 
@@ -861,6 +917,177 @@ async def delete_overlay(overlay_id: str):
         raise HTTPException(404, "not found")
     await _broadcast({"type": "overlay_deleted", "overlay_id": overlay_id})
     return {"ok": True}
+
+
+# --- automation rules and ad breaks -----------------------------------------
+
+_HHMM = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$")
+
+
+def _check_rule(rule: OverlayRule) -> None:
+    if not automation.valid_zone(rule.tz):
+        raise HTTPException(422, f"unknown time zone {rule.tz!r}")
+    for v in (rule.window_start, rule.window_end):
+        if v and not _HHMM.match(v):
+            raise HTTPException(422, f"times must be HH:MM, got {v!r}")
+    if any((not isinstance(d, int)) or d < 0 or d > 6 for d in rule.days):
+        raise HTTPException(422, "days are 0 (Monday) to 6 (Sunday)")
+    if rule.duration_s >= rule.every_s:
+        raise HTTPException(422, "the overlay must be shorter than the interval between "
+                                 "occurrences")
+    if rule.duration_s > MAX_OVERLAY_SECONDS:
+        raise HTTPException(422, "an overlay can last at most 6 hours")
+    _resolve_art(rule.overlay_type.value, rule.asset_id, None)
+    rule.anchor = _aware(rule.anchor)
+    if rule.active_from:
+        rule.active_from = _aware(rule.active_from)
+    if rule.active_until:
+        rule.active_until = _aware(rule.active_until)
+
+
+async def _clear_future_occurrences(ch: Channel, rule_id: str) -> int:
+    """Delete a rule's occurrences that have not gone on air; aired (and dropped,
+    past) ones stay for the report."""
+    window = await _schedule_window(ch)
+    out_edge = datetime.fromisoformat(window["output_edge_pdt"])
+    n = 0
+    for o in store.overlays_for_channel(ch.id):
+        if o.rule_id == rule_id and store.injected_count(o.id) == 0 and o.start_pdt > out_edge:
+            store.delete_overlay(o.id)
+            await _broadcast({"type": "overlay_deleted", "overlay_id": o.id})
+            n += 1
+    return n
+
+
+def _rule_out(rule: OverlayRule) -> dict:
+    d = rule.model_dump(mode="json")
+    occ = [o for o in store.overlays_for_channel(rule.channel_id) if o.rule_id == rule.id]
+    now = datetime.now(timezone.utc)
+    upcoming = sorted((o for o in occ if o.enabled and o.end_pdt > now), key=lambda o: o.start_pdt)
+    d["next_start_pdt"] = upcoming[0].start_pdt.isoformat() if upcoming else None
+    d["counts"] = {
+        "aired": sum(1 for o in occ if store.injected_count(o.id) > 0),
+        "dropped": sum(1 for o in occ if o.outcome == "dropped"),
+        "delayed": sum(1 for o in occ if any(h.get("event") == "delayed" for h in o.history)),
+        "upcoming": len(upcoming),
+    }
+    return d
+
+
+@app.get("/api/channels/{channel_id}/rules")
+async def list_rules(channel_id: str):
+    if not store.get_channel(channel_id):
+        raise HTTPException(404, "channel not found")
+    rules = sorted(store.rules_for_channel(channel_id), key=lambda r: r.created_at)
+    return [_rule_out(r) for r in rules]
+
+
+@app.post("/api/channels/{channel_id}/rules")
+async def create_rule(channel_id: str, req: RuleRequest):
+    ch = store.get_channel(channel_id)
+    if not ch or not ch.variants:
+        raise HTTPException(404, "channel not found")
+    fields = req.model_dump(exclude_none=True, exclude={"channel_id"})
+    if "anchor" not in fields:
+        window = await _schedule_window(ch)
+        fields["anchor"] = datetime.fromisoformat(window["earliest_start_pdt"]) + timedelta(seconds=5)
+    try:
+        rule = OverlayRule(id=new_id(), channel_id=channel_id, **fields)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    _check_rule(rule)
+    store.add_rule(rule)
+    log.info("rule created id=%s ch=%s type=%s every=%ss duration=%ss", rule.id,
+             channel_id, rule.overlay_type.value, rule.every_s, rule.duration_s)
+    window = await _schedule_window(ch)
+    for o in _materialize_rules(ch, datetime.fromisoformat(window["earliest_start_pdt"]),
+                                force=True):
+        await _broadcast({"type": "overlay_dropped" if o.outcome else "overlay_created",
+                          "overlay": o.model_dump(mode="json")})
+    await _run_ad_policy(ch, window)
+    await _broadcast({"type": "rule_changed", "channel_id": channel_id, "rule_id": rule.id})
+    return _rule_out(rule)
+
+
+@app.put("/api/rules/{rule_id}")
+async def update_rule(rule_id: str, req: RuleRequest):
+    """Change a rule. Occurrences that have not aired are rebuilt from the new
+    settings; aired ones are kept as they were."""
+    rule = store.get_rule(rule_id)
+    if rule is None:
+        raise HTTPException(404, "rule not found")
+    ch = store.get_channel(rule.channel_id)
+    if not ch or not ch.variants:
+        raise HTTPException(404, "channel not found")
+    data = rule.model_dump()
+    data.update(req.model_dump(exclude_unset=True, exclude={"channel_id"}))
+    try:
+        updated = OverlayRule(**data)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    _check_rule(updated)
+    store.add_rule(updated)
+    await _clear_future_occurrences(ch, rule_id)
+    window = await _schedule_window(ch)
+    if updated.enabled:
+        for o in _materialize_rules(ch, datetime.fromisoformat(window["earliest_start_pdt"]),
+                                    force=True):
+            await _broadcast({"type": "overlay_dropped" if o.outcome else "overlay_created",
+                              "overlay": o.model_dump(mode="json")})
+        await _run_ad_policy(ch, window)
+    await _broadcast({"type": "rule_changed", "channel_id": ch.id, "rule_id": rule_id})
+    return _rule_out(updated)
+
+
+@app.delete("/api/rules/{rule_id}")
+async def delete_rule(rule_id: str):
+    rule = store.get_rule(rule_id)
+    if rule is None:
+        raise HTTPException(404, "rule not found")
+    ch = store.get_channel(rule.channel_id)
+    removed = await _clear_future_occurrences(ch, rule_id) if ch and ch.variants else 0
+    store.delete_rule(rule_id)
+    log.info("rule deleted id=%s (%d upcoming occurrence(s) removed)", rule_id, removed)
+    await _broadcast({"type": "rule_changed", "channel_id": rule.channel_id, "rule_id": rule_id})
+    return {"ok": True, "removed_occurrences": removed}
+
+
+@app.get("/api/rules/{rule_id}/occurrences")
+async def rule_occurrences(rule_id: str, limit: int = 50):
+    rule = store.get_rule(rule_id)
+    if rule is None:
+        raise HTTPException(404, "rule not found")
+    ch = store.get_channel(rule.channel_id)
+    edge = None
+    if ch and ch.variants:
+        try:
+            pl = await _channel_media(ch.id, ch.variants[0].origin_uri)
+            edge = _output_edge(ch, _live_edge_pdt(pl), pl.target_duration)
+        except Exception:  # noqa: BLE001
+            edge = None
+    occ = sorted((o for o in store.overlays_for_channel(rule.channel_id) if o.rule_id == rule_id),
+                 key=lambda o: o.start_pdt, reverse=True)[:max(1, min(limit, 500))]
+    out = []
+    for o in occ:
+        d = o.model_dump(mode="json")
+        d["status"] = _overlay_status(o, edge)
+        d["injected_count"] = store.injected_count(o.id)
+        out.append(d)
+    return out
+
+
+@app.get("/api/channels/{channel_id}/ad-breaks")
+async def list_ad_breaks(channel_id: str, hours: float = 24.0):
+    """Ad breaks seen on this channel: the live ones the tracker holds, then older
+    ones from the database."""
+    if not store.get_channel(channel_id):
+        raise HTTPException(404, "channel not found")
+    live = {b.id: b.to_dict() for b in _tracker(channel_id).breaks}
+    since = datetime.now(timezone.utc) - timedelta(hours=max(0.1, min(hours, 24 * 31)))
+    for row in db.load_ad_breaks(channel_id, since=since):
+        live.setdefault(row["id"], {**row, "open": row["end"] is None,
+                                    "effective_end": row["end"]})
+    return sorted(live.values(), key=lambda b: b["start"], reverse=True)
 
 
 # --- insights --------------------------------------------------------------
@@ -925,6 +1152,7 @@ def _teardown_processing(ch: Channel) -> None:
         _origin_cache.pop(v.origin_uri, None)
         _origin_locks.pop(v.origin_uri, None)
     _drop_timelines(ch.id)
+    _trackers.pop(ch.id, None)
 
 
 @app.post("/api/channels/{channel_id}/stop", response_model=Channel)
@@ -1254,23 +1482,161 @@ def _log_skip(channel_id: str, overlay_id: str, seq: int, ready: int, total: int
 
 # --- background pre-warm: transcode overlays the moment they're schedulable --
 
+def _earliest_from(ch: Channel, output_edge: datetime) -> datetime:
+    codec = "hevc" if _is_hevc(ch) else "h264"
+    measured = pool.transcode_seconds(ch.id)
+    transcode_s = max(measured or 0.0, DEFAULT_TRANSCODE_S[codec] if measured is None else 2.0)
+    return output_edge + timedelta(seconds=transcode_s + START_MARGIN_S)
+
+
+def _policy_context(ch: Channel, output_edge: datetime) -> adpolicy.Context:
+    return adpolicy.Context(output_edge=output_edge,
+                            earliest=_earliest_from(ch, output_edge),
+                            guard=ch.ad_guard_seconds, now=datetime.now(timezone.utc))
+
+
+async def _publish_changes(changes: list) -> None:
+    for action, o in changes:
+        store.add_overlay(o)
+        kind = {"created": "overlay_created", "dropped": "overlay_dropped"}.get(
+            action, "overlay_updated")
+        last = o.history[-1] if o.history else {}
+        log.info("ad policy: %s overlay=%s ch=%s window=%s..%s (%s)", action, o.id,
+                 o.channel_id, o.start_pdt.isoformat(), o.end_pdt.isoformat(),
+                 last.get("reason", ""))
+        await _broadcast({"type": kind, "overlay": o.model_dump(mode="json")})
+
+
+async def _apply_policy(ch: Channel, output_edge: datetime) -> None:
+    if not ch.protect_ad_breaks:
+        return
+    tracker = _tracker(ch.id)
+    if not tracker.breaks:
+        return
+    changes = adpolicy.apply(store.overlays_for_channel(ch.id), tracker.breaks,
+                             _policy_context(ch, output_edge), store.injected_count, new_id)
+    await _publish_changes(changes)
+
+
+async def _run_ad_policy(ch: Channel, window: dict) -> None:
+    await _apply_policy(ch, datetime.fromisoformat(window["output_edge_pdt"]))
+
+
+# Rules are materialized every few seconds, not every pre-warm tick.
+_last_materialize: dict[str, float] = {}
+MATERIALIZE_INTERVAL = 5.0
+
+
+def _rule_art(rule: OverlayRule) -> Optional[tuple]:
+    try:
+        return _resolve_art(rule.overlay_type.value, rule.asset_id, None)
+    except HTTPException as exc:
+        log.warning("rule %s has no usable image: %s", rule.id, exc.detail)
+        return None
+
+
+def _materialize_rules(ch: Channel, earliest: datetime, force: bool = False) -> list:
+    """Create each enabled rule's next occurrences (up to automation.MAX_AHEAD
+    ahead). An occurrence that would clash is still recorded, as dropped, so the
+    dashboard can show why it never aired."""
+    now_m = time.monotonic()
+    if not force and now_m - _last_materialize.get(ch.id, 0.0) < MATERIALIZE_INTERVAL:
+        return []
+    _last_materialize[ch.id] = now_m
+    created = []
+    overlays = store.overlays_for_channel(ch.id)
+    now = datetime.now(timezone.utc)
+    for rule in store.rules_for_channel(ch.id):
+        if not rule.enabled:
+            continue
+        mine = [o for o in overlays if o.rule_id == rule.id]
+        have = {o.occurrence for o in mine}
+        pending = sum(1 for o in mine if o.enabled and o.start_pdt >= earliest)
+        room = automation.MAX_AHEAD - pending
+        if room <= 0:
+            continue
+        art = None
+        dur = timedelta(seconds=rule.duration_s)
+        for n, t in automation.occurrences(rule, earliest, earliest + automation.horizon(rule)):
+            if room <= 0:
+                break
+            if n in have:
+                continue
+            if rule.max_per_hour:
+                hk = automation.hour_key(rule, t)
+                aired = sum(1 for o in mine if o.outcome != "dropped"
+                            and automation.hour_key(rule, o.requested_start or o.start_pdt) == hk)
+                if aired >= rule.max_per_hour:
+                    continue
+            art = art or _rule_art(rule)
+            if art is None:
+                break
+            o = OverlayEvent(
+                id=new_id(), channel_id=ch.id, overlay_type=rule.overlay_type,
+                image_filename=art[0], asset_id=art[1], start_pdt=t, end_pdt=t + dur,
+                options=dict(rule.options or {}), rule_id=rule.id, occurrence=n,
+                requested_start=t,
+                history=[{"at": now.isoformat(), "event": "scheduled",
+                          "reason": f"automation rule \"{rule.name}\""}])
+            other = _clash(ch.id, rule.overlay_type.value, t, t + dur) or next(
+                (x for x in mine if x.enabled and x.start_pdt < t + dur and x.end_pdt > t), None)
+            if other is not None:
+                o.enabled = False
+                o.outcome = "dropped"
+                o.history.append({"at": now.isoformat(), "event": "dropped",
+                                  "reason": (f"overlaps the {other.overlay_type.value.replace('_', ' ')} "
+                                             f"overlay at {other.start_pdt.isoformat(timespec='seconds')}")})
+            store.add_overlay(o)
+            mine.append(o)
+            overlays.append(o)
+            have.add(n)
+            created.append(o)
+            room -= 1
+    return created
+
+
 async def _prewarm_channel(ch: Channel) -> None:
-    """Queue overlay transcodes for EVERY variant as soon as a covered origin
-    segment appears — long before it reaches our held-back live edge. This is
-    what starts transcoding right after an overlay is scheduled (the input
-    segments arrive early) and fans the work out across all variants in
-    parallel, so segments are ready before any player asks for them."""
+    """Per channel, every tick:
+
+    1. read ad markers from variant 0's playlist;
+    2. create automation occurrences that are coming up;
+    3. move overlays out of ad breaks (delay / end early + replay);
+    4. queue overlay transcodes for EVERY variant as soon as a covered origin
+       segment appears — long before it reaches our held-back live edge, fanned out
+       across all variants in parallel so segments are ready before any player asks.
+    """
+    tracker = _tracker(ch.id)
+    try:
+        pl0 = await _channel_media(ch.id, ch.variants[0].origin_uri)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("prewarm origin fetch failed ch=%s v0: %s", ch.id, exc)
+        return
+    for b in tracker.ingest(pl0):
+        db.upsert_ad_break(ch.id, b)
+        await _broadcast({"type": "ad_break", "channel_id": ch.id, "ad_break": b.to_dict()})
+    origin_edge = _live_edge_pdt(pl0)
+    if origin_edge is not None:
+        output_edge = _output_edge(ch, origin_edge, pl0.target_duration)
+        for o in _materialize_rules(ch, _earliest_from(ch, output_edge)):
+            await _broadcast({"type": "overlay_dropped" if o.outcome else "overlay_created",
+                              "overlay": o.model_dump(mode="json")})
+        await _apply_policy(ch, output_edge)
+
     overlays = [o for o in store.overlays_for_channel(ch.id) if o.enabled]
     if not overlays:
         return
+    breaks = tracker.breaks if ch.protect_ad_breaks else []
     for vi, variant in enumerate(ch.variants):
         try:
-            pl = await _channel_media(ch.id, variant.origin_uri)
+            pl = pl0 if vi == 0 else await _channel_media(ch.id, variant.origin_uri)
         except Exception as exc:  # noqa: BLE001
             log.debug("prewarm origin fetch failed ch=%s v%s: %s", ch.id, vi, exc)
             continue
         vp = variant_video_params(variant)
         for seg in pl.segments:
+            iv = _seg_interval(seg)
+            if iv is not None and breaks and adpolicy.segment_in_break(breaks, *iv):
+                continue
             cid, members = _composition(overlays, seg)
             if cid is not None:
                 pool.ensure(_make_overlay_job(ch.id, vi, vp, seg, members, cid))
@@ -1343,6 +1709,7 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
     tl = _timeline(channel_id, variant_index)
     # Look-ahead safety net: make sure THIS variant's covered segments are queued
     # (the background pre-warm loop already queues every variant continuously).
+    breaks = _tracker(channel_id).breaks if ch.protect_ad_breaks else []
     for seg in pl.segments:
         cid, members = _composition(overlays, seg)
         if cid is not None and seg.seq > tl.max_frozen_seq:
@@ -1356,8 +1723,15 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
         cid, members = _composition(overlays, seg)
         if cid is None:
             return ("origin", seg.uri, None)
-        pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, members, cid))
+        # Safety net: never put an overlay on a segment inside a known ad break,
+        # even if the break was detected too late for the policy to move it.
+        # (If another variant already committed this seq, its decision still wins.)
+        iv = _seg_interval(seg)
+        in_break = bool(breaks) and iv is not None and adpolicy.segment_in_break(breaks, *iv)
+        if not in_break:
+            pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, members, cid))
         ready, nready = _all_variants_ready(ch, cid, seg.seq)
+        ready = ready and not in_break
         # The first variant to freeze this seq commits the decision (composition id
         # when all variants are ready, else origin); every other variant AND the
         # audio/subtitle renditions follow that same committed decision, so the
@@ -1369,7 +1743,8 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
                 store.mark_injected(oid, seg.seq)
             rel = segment_path(channel_id, variant_index, decided, seg.seq)
             return ("overlay", rel, decided)
-        _log_skip(channel_id, cid, seg.seq, nready, len(ch.variants))
+        if not in_break:
+            _log_skip(channel_id, cid, seg.seq, nready, len(ch.variants))
         return ("origin", seg.uri, None)
 
     before_max = tl.max_frozen_seq

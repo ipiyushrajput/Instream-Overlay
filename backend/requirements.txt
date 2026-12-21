@@ -8,3 +8,5 @@ PyMySQL==1.1.1
 cryptography==42.0.8
 python-dotenv==1.0.1
 alembic==1.13.2
+# IANA time zones for automation rules (Windows ships none).
+tzdata==2025.2

@@ -6,13 +6,17 @@ import OverlayControls from "../OverlayControls.jsx";
 import ApiExplorer from "../ApiExplorer.jsx";
 import Timeline from "../Timeline.jsx";
 import { PageBody, PageHeader } from "../components/layout/PageHeader";
-import { Card, CardHeader, CopyButton, EmptyState, LiveChip, MetricTile, Spinner } from "../components/ui";
+import { Card, CardHeader, CopyButton, EmptyState, LiveChip, MetricTile, Spinner, Tabs } from "../components/ui";
 import { IconClose, IconEdit } from "../components/ui/icons";
 import EditOverlay from "../EditOverlay.jsx";
+import Automation from "../Automation.jsx";
+import { humanize } from "../lib/format.js";
 
 // scheduled → blue (orienting), active → clean (on air), finished → neutral,
 // expired without delivering a segment → pink (it never reached viewers).
-const STATUS_CHIP = { scheduled: "chip-blue", active: "chip-clean", completed: "chip-neutral", expired: "chip-pink" };
+const STATUS_CHIP = { scheduled: "chip-blue", active: "chip-clean", completed: "chip-neutral", expired: "chip-pink", dropped: "chip-pink" };
+const EVENT_LABEL = { delayed: "Delayed", rescheduled: "Moved back", ended_early: "Cut short", replay: "Replay",
+                      dropped: "Dropped", edited: "Edited", scheduled: "Automation" };
 
 export default function ChannelConsole() {
   const { id } = useParams();
@@ -23,6 +27,8 @@ export default function ChannelConsole() {
   const [playheadPdt, setPlayheadPdt] = useState(null);
   const [log, setLog] = useState([]);
   const [editing, setEditing] = useState(null);
+  const [tab, setTab] = useState("live");
+  const [breaks, setBreaks] = useState([]);
   const wsRef = useRef(null);
 
   const outputUrl = api.masterUrl(id);
@@ -33,6 +39,9 @@ export default function ChannelConsole() {
   async function refreshOverlays() {
     try { setOverlays(await api.listOverlays(id)); } catch { /* ignore */ }
   }
+  async function refreshBreaks() {
+    try { setBreaks(await api.adBreaks(id)); } catch { /* ignore */ }
+  }
 
   useEffect(() => {
     let alive = true;
@@ -40,10 +49,11 @@ export default function ChannelConsole() {
     const tick = async () => {
       try { const s = await api.channelStatus(id); if (alive) setStatus(s); } catch { /* */ }
     };
-    tick(); refreshOverlays();
+    tick(); refreshOverlays(); refreshBreaks();
     const i1 = setInterval(tick, 5000);
     const i2 = setInterval(refreshOverlays, 6000);
-    return () => { alive = false; clearInterval(i1); clearInterval(i2); };
+    const i3 = setInterval(refreshBreaks, 15000);
+    return () => { alive = false; clearInterval(i1); clearInterval(i2); clearInterval(i3); };
   }, [id]);
 
   useEffect(() => {
@@ -56,7 +66,22 @@ export default function ChannelConsole() {
         if (m.type === "segment_status" && m.status !== "processing")
           pushLog(`seg v${m.variant_index} #${m.seq} → ${m.status}`);
         else if (m.type === "overlay_created") { pushLog("overlay scheduled"); refreshOverlays(); }
-        else if (m.type === "overlay_deleted" || m.type === "overlay_updated") refreshOverlays();
+        else if (m.type === "overlay_deleted" || m.type === "overlay_updated") {
+          const h = m.overlay?.history?.[m.overlay.history.length - 1];
+          if (h && ["delayed", "rescheduled", "ended_early"].includes(h.event))
+            pushLog(`${m.overlay.overlay_type} ${EVENT_LABEL[h.event].toLowerCase()}: ${humanize(h.reason)}`);
+          refreshOverlays();
+        }
+        else if (m.type === "overlay_dropped") {
+          const h = m.overlay?.history?.[m.overlay.history.length - 1];
+          pushLog(`${m.overlay?.overlay_type} dropped${h ? `: ${humanize(h.reason)}` : ""}`);
+          refreshOverlays();
+        }
+        else if (m.type === "ad_break") {
+          const b = m.ad_break;
+          pushLog(b.end ? `ad break ${fmt(b.start)} → ${fmt(b.end)} (${b.source})` : `ad break started ${fmt(b.start)} (${b.source})`);
+          refreshBreaks(); refreshOverlays();
+        }
       } catch { /* */ }
     };
     return () => ws.close();
@@ -98,6 +123,13 @@ export default function ChannelConsole() {
       />
 
       <PageBody>
+        <Tabs tabs={[{ id: "live", label: "Live" }, { id: "automation", label: "Automation & ad breaks" }]}
+              value={tab} onChange={setTab} />
+        {tab === "automation" && (
+          <Automation channel={channel} onChannel={setChannel} breaks={breaks} onLog={pushLog} />
+        )}
+        {/* Kept mounted while hidden, so the players keep their place. */}
+        <div className={tab === "live" ? "space-y-6" : "panel-hidden"}>
         {/* Dual preview: input origin (left) vs our overlaid output (right) */}
         <div className="grid gap-4 lg:grid-cols-2">
           <Card>
@@ -125,16 +157,21 @@ export default function ChannelConsole() {
           liveEdgePdt={status?.live_edge_pdt}
           bufferSeconds={(status?.buffer_segments || 0) * (status?.target_duration || 6)}
           overlays={overlays}
+          adBreaks={breaks}
         />
 
         {status && (
-          <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
             <MetricTile label="Live edge" value={fmt(status.live_edge_pdt)} />
             <MetricTile label="Buffer" value={status.buffer_segments} suffix="seg" />
             <MetricTile label="Min lead" value={status.min_lead_seconds} suffix="s" />
             <MetricTile label="Window" value={status.segment_count} suffix="seg" />
             <MetricTile label="Active overlays" value={status.active_overlays}
                         tone={status.active_overlays ? "clean" : "default"} />
+            <MetricTile label={status.in_ad_break ? "In ad break" : "Next ad break"}
+                        value={status.in_ad_break ? (status.ad_break?.end ? `until ${fmt(status.ad_break.end)}` : "open")
+                               : (status.next_ad_break ? fmt(status.next_ad_break.start) : "—")}
+                        tone={status.in_ad_break ? "pink" : "default"} />
           </div>
         )}
 
@@ -158,10 +195,13 @@ export default function ChannelConsole() {
                             <div className="flex items-center gap-2">
                               <img className="h-7 w-12 rounded-[3px] bg-ink object-contain"
                                    src={`${API_BASE}/uploads/${encodeURIComponent(o.image_filename)}`} alt="" />
-                              <span className="font-semibold capitalize">{o.overlay_type.replace("_", " ")}</span>
+                              <span className="whitespace-nowrap font-semibold capitalize">{o.overlay_type.replace("_", " ")}</span>
                             </div>
                           </td>
-                          <td className="mono whitespace-nowrap text-ink-muted">{fmt(o.start_pdt)} → {fmt(o.end_pdt)}</td>
+                          <td className="whitespace-nowrap text-ink-muted">
+                            <span className="mono">{fmt(o.start_pdt)} → {fmt(o.end_pdt)}</span>
+                            <OverlayNotes o={o} />
+                          </td>
                           <td className="mono text-ink-muted">{o.injected_count > 0 ? `${o.injected_count} seg` : "—"}</td>
                           <td className="whitespace-nowrap text-right">
                             {o.status === "scheduled" && (
@@ -195,6 +235,7 @@ export default function ChannelConsole() {
             </Card>
           </div>
         </div>
+        </div>
       </PageBody>
       {editing && (
         <EditOverlay overlay={editing} onClose={() => setEditing(null)}
@@ -205,3 +246,23 @@ export default function ChannelConsole() {
 }
 
 function fmt(iso) { if (!iso) return "—"; try { return new Date(iso).toLocaleTimeString(); } catch { return iso; } }
+
+/** Why an overlay is where it is: automation, ad-break delays, cut short, replays. */
+function OverlayNotes({ o }) {
+  const notes = (o.history || []).filter((h) => h.event !== "scheduled" && h.event !== "edited");
+  const last = notes[notes.length - 1];
+  if (!o.rule_id && !o.replay_of && !last) return null;
+  return (
+    <div className="mt-0.5 flex flex-wrap items-center gap-1 text-micro">
+      {o.rule_id && <span className="chip-neutral">auto</span>}
+      {o.replay_of && <span className="chip-violet">replay</span>}
+      {last && (
+        <span title={notes.map((h) => `${EVENT_LABEL[h.event] || h.event}: ${humanize(h.reason)}`).join("\n")}>
+          {EVENT_LABEL[last.event] || last.event}
+          {last.from && last.to && last.event !== "ended_early" ? ` from ${fmt(last.from)}` : ""}
+          {" · "}{humanize(last.reason)}
+        </span>
+      )}
+    </div>
+  );
+}

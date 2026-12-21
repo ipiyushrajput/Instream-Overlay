@@ -253,6 +253,18 @@ body {
   .tl-ev-on {
     @apply animate-pulse bg-spectrum;
   }
+  /* Ad breaks: hatched, behind the overlay blocks, so a delay reads at a glance. */
+  .tl-ad {
+    @apply absolute inset-y-1.5 z-[1] flex items-start justify-center overflow-hidden rounded-[4px]
+      border border-pink-200 text-[9px] font-semibold tracking-[0.08em] text-pink-600;
+    background: repeating-linear-gradient(
+      -45deg,
+      theme('colors.pink.50'),
+      theme('colors.pink.50') 4px,
+      rgba(255, 45, 85, 0.14) 4px,
+      rgba(255, 45, 85, 0.14) 8px
+    );
+  }
   .tl-live {
     @apply absolute inset-y-1.5 z-[4] w-0.5 -translate-x-1/2 bg-pink-500;
   }
