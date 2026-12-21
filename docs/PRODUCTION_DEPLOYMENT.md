@@ -147,6 +147,9 @@ The schema is owned by Alembic (`backend/alembic/`), run by `python -m app.migra
 - A database built by an **older build** (tables created by `create_all`, no history) is
   stamped at the baseline `0001_initial` — which describes exactly those tables — and kept.
 - A new migration: `cd backend && .venv/bin/alembic revision -m "what changed"`, edit it, commit.
+- Current migrations: `0001_initial`, `0002_overlay_assets` (overlay library),
+  `0003_rules_ad_breaks` (automation rules, detected ad breaks), `0004_tracking_alerts`
+  (delivery tracking, alerts). An upgrade applies the missing ones automatically.
 
 ## 5. Upgrading and rolling back
 
@@ -181,7 +184,8 @@ cd /opt/tvpstudio/backend && sudo -u tvpstudio .venv/bin/alembic downgrade -1
 | Restore | `gunzip -c /var/backups/tvpstudio/tvpstudio-<stamp>.sql.gz \| mysql -h <rds> -u tvpstudio -p tvpstudio` |
 
 **Disk.** Transcoded segments older than `OVERLAY_SEGMENT_RETENTION` (1800 s) are swept every
-`OVERLAY_RETENTION_INTERVAL` (300 s). The health check reports `disk` degraded below
+`OVERLAY_RETENTION_INTERVAL` (300 s). Proof stills (`<data>/proof`, about 20 KB per aired
+overlay) are kept 30 days; operator text for text overlays sits in `<data>/text` (tiny). The health check reports `disk` degraded below
 `OVERLAY_MIN_FREE_DISK_MB` (2048).
 
 **Repository hygiene** (for anyone committing): enable the hooks once per clone with
@@ -190,6 +194,11 @@ from `backend/.env`; `commit-msg` strips AI-attribution trailers, so the reposit
 contributor stays its owner. CI (`.github/workflows/ci.yml`) runs the backend tests, migrates a
 real MySQL 8 twice, typechecks and builds the console for `/tvpstudio/`, and checks the shell
 scripts and the rendered nginx configuration.
+
+**Outbound calls the features make.** Besides channel origins: XMLTV guide URLs used by EPG
+rules (fetched every 15 minutes while a rule is enabled) and alert webhook URLs set on a channel.
+Both are operator-entered, like origins; the ALB IP restriction is what keeps them to trusted
+operators until login arrives.
 
 ## 7. Verifying a deployment
 

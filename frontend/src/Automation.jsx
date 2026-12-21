@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "./api.js";
-import { Card, CardHeader, EmptyState, Field, InlineAlert, SegmentedControl, cx } from "./components/ui";
+import { Card, CardHeader, CopyButton, EmptyState, Field, InlineAlert, SegmentedControl, cx } from "./components/ui";
 import { IconClose, IconEdit } from "./components/ui/icons";
-import { LOGO_CORNERS, typeLabel } from "./lib/overlayTypes.js";
-import { TZ, fmtTime } from "./OverlayControls.jsx";
+import { typeLabel } from "./lib/overlayTypes.js";
+import { TZ, fmtTime, toLocalInput } from "./lib/format.js";
+import TypeOptions, { defaultOptions, optionsError, serializeOptions } from "./TypeOptions.jsx";
 import { humanize } from "./lib/format.js";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -16,8 +17,21 @@ const EVERY = [
 const blank = () => ({
   name: "", overlay_type: "logo", asset_id: null, duration_s: 10, every_s: 300,
   window_start: "", window_end: "", days: [0, 1, 2, 3, 4, 5, 6], max_per_hour: "",
-  options: { corner: "top_right", size: 0.08, opacity: 1 }, enabled: true,
+  options: defaultOptions("logo"), enabled: true,
+  trigger: "cadence", delay_s: 0, epg_url: "", epg_channel: "", epg_match: "",
 });
+
+const TRIGGERS = [
+  { value: "cadence", label: "On a cadence" }, { value: "after_break", label: "After each ad break" },
+  { value: "epg", label: "At programme starts" }, { value: "manual", label: "When fired (API)" },
+];
+const TRIGGER_NAME = { after_break: "after each ad break", epg: "at programme starts", manual: "when fired" };
+const TRIGGER_HINT = {
+  cadence: "Repeats at a fixed interval, inside the days and hours below.",
+  after_break: "Goes on air when each ad break ends, after the channel's wait time.",
+  epg: "Goes on air when matching programmes start, from an XMLTV programme guide.",
+  manual: "Only goes on air when an outside system (or you) calls its fire URL.",
+};
 
 function fmtWhen(iso) {
   if (!iso) return "—";
@@ -74,17 +88,25 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
   }, [form?.overlay_type]);
 
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
-  const setOpt = (k, v) => setForm((f) => ({ ...f, options: { ...f.options, [k]: v } }));
+  useEffect(() => {
+    if (form && !form.id) setForm((f) => ({ ...f, options: defaultOptions(f.overlay_type) }));
+  }, [form?.overlay_type]);
 
   async function save() {
+    const oerr = optionsError(form.overlay_type, form.options);
+    if (oerr) { setErr(oerr); return; }
     setBusy(true); setErr(null);
     const body = {
-      name: form.name || `${typeLabel(types, form.overlay_type)} every ${everyLabel(Number(form.every_s))}`,
+      name: form.name || `${typeLabel(types, form.overlay_type)} ${form.trigger === "cadence" ? `every ${everyLabel(Number(form.every_s))}` : TRIGGER_NAME[form.trigger]}`,
       overlay_type: form.overlay_type, asset_id: form.asset_id,
       duration_s: Number(form.duration_s), every_s: Number(form.every_s), tz: TZ,
       window_start: form.window_start || null, window_end: form.window_end || null,
       days: form.days, max_per_hour: form.max_per_hour ? Number(form.max_per_hour) : null,
-      options: form.overlay_type === "logo" ? form.options : {}, enabled: form.enabled,
+      options: serializeOptions(form.overlay_type, form.options), enabled: form.enabled,
+      trigger: form.trigger, delay_s: Number(form.delay_s) || 0,
+      epg_url: form.trigger === "epg" ? form.epg_url : null,
+      epg_channel: form.trigger === "epg" ? form.epg_channel : null,
+      epg_match: form.trigger === "epg" ? (form.epg_match || null) : null,
     };
     try {
       const r = form.id ? await api.updateRule(form.id, body) : await api.createRule(cid, body);
@@ -151,25 +173,26 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
                 </div>
                 <p className="mt-1 text-micro text-ink-muted">Manage images on the <Link className="text-brand-600 hover:underline" to="/overlays">Overlays</Link> page.</p>
               </div>
-              {form.overlay_type === "logo" && (
-                <div className="space-y-2 rounded-tile border border-surface-line bg-surface-raised p-3">
-                  <SegmentedControl options={LOGO_CORNERS} value={form.options.corner} onChange={(v) => setOpt("corner", v)} ariaLabel="Logo corner" />
-                  <div className="grid grid-cols-2 gap-3">
-                    <Field label={`Size · ${Math.round(form.options.size * 100)} %`} htmlFor="ru-size">
-                      <input id="ru-size" type="range" min="0.04" max="0.25" step="0.01" value={form.options.size}
-                             onChange={(e) => setOpt("size", Number(e.target.value))} className="w-full" />
-                    </Field>
-                    <Field label={`Opacity · ${Math.round(form.options.opacity * 100)} %`} htmlFor="ru-op">
-                      <input id="ru-op" type="range" min="0.2" max="1" step="0.05" value={form.options.opacity}
-                             onChange={(e) => setOpt("opacity", Number(e.target.value))} className="w-full" />
-                    </Field>
-                  </div>
+              <TypeOptions type={form.overlay_type} value={form.options} idPrefix="ru"
+                           onChange={(o) => set("options", o)} />
+              <div className="space-y-2">
+                <p className="field-label">Goes on air</p>
+                <SegmentedControl options={TRIGGERS} value={form.trigger} onChange={(v) => set("trigger", v)} ariaLabel="Trigger" />
+                <p className="text-micro text-ink-muted">{TRIGGER_HINT[form.trigger]}</p>
+              </div>
+              {form.trigger === "epg" && <EpgPicker form={form} set={set} />}
+              {(form.trigger === "after_break" || form.trigger === "epg") && (
+                <Field label={form.trigger === "epg" ? "Seconds after the programme starts" : "Extra seconds after the break (on top of the wait)"} htmlFor="ru-delay">
+                  <input id="ru-delay" className="input w-32" type="number" min="0" max="3600" value={form.delay_s}
+                         onChange={(e) => set("delay_s", e.target.value)} />
+                </Field>
+              )}
+              {form.trigger === "cadence" && (
+                <div className="space-y-2">
+                  <p className="field-label">Every</p>
+                  <SegmentedControl options={EVERY} value={Number(form.every_s)} onChange={(v) => set("every_s", v)} ariaLabel="Interval" />
                 </div>
               )}
-              <div className="space-y-2">
-                <p className="field-label">Every</p>
-                <SegmentedControl options={EVERY} value={Number(form.every_s)} onChange={(v) => set("every_s", v)} ariaLabel="Interval" />
-              </div>
               <div className="grid gap-3 sm:grid-cols-3">
                 <Field label="On air for (seconds)" htmlFor="ru-dur">
                   <input id="ru-dur" className="input" type="number" min="1" step="1" value={form.duration_s} onChange={(e) => set("duration_s", e.target.value)} />
@@ -231,7 +254,7 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
                           <div className="text-micro capitalize text-ink-muted">{typeLabel(types, r.overlay_type)}</div>
                         </td>
                         <td className="whitespace-nowrap text-small text-ink-muted">
-                          {fmtDur(r.duration_s)} every {everyLabel(r.every_s)}
+                          {fmtDur(r.duration_s)} {r.trigger === "cadence" || !r.trigger ? `every ${everyLabel(r.every_s)}` : TRIGGER_NAME[r.trigger]}
                           {(r.window_start || r.window_end) && <div className="text-micro">{r.window_start || "00:00"}–{r.window_end || "24:00"} {r.tz}</div>}
                         </td>
                         <td className="mono whitespace-nowrap text-ink-muted">{r.enabled ? fmtWhen(r.next_start_pdt) : "paused"}</td>
@@ -239,7 +262,7 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
                         <td className="whitespace-nowrap text-right">
                           <button className="btn-quiet" onClick={() => toggle(r)}>{r.enabled ? "Pause" : "Resume"}</button>
                           <button className="btn-quiet" aria-label="Edit rule" title="Edit"
-                                  onClick={() => { setErr(null); setForm({ ...blank(), ...r, window_start: r.window_start || "", window_end: r.window_end || "", max_per_hour: r.max_per_hour || "", options: { ...blank().options, ...(r.options || {}) } }); }}>
+                                  onClick={() => { setErr(null); setForm({ ...blank(), ...r, window_start: r.window_start || "", window_end: r.window_end || "", max_per_hour: r.max_per_hour || "", epg_url: r.epg_url || "", epg_channel: r.epg_channel || "", epg_match: r.epg_match || "", options: { ...defaultOptions(r.overlay_type), ...(r.options || {}), ...(r.options?.target ? { target: toLocalInput(new Date(r.options.target)) } : {}) } }); }}>
                             <IconEdit size={14} />
                           </button>
                           <button className="btn-quiet text-pink-600 hover:bg-pink-50" aria-label="Delete rule" onClick={() => remove(r)}>
@@ -249,6 +272,7 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
                       </tr>
                       {openRule === r.id && (
                         <tr><td colSpan={5} className="bg-surface-raised">
+                          <FireLink rule={r} onLog={onLog} />
                           <OccurrenceList items={occ} />
                         </td></tr>
                       )}
@@ -332,5 +356,74 @@ function OccurrenceList({ items }) {
         );
       })}
     </ul>
+  );
+}
+
+/** Pick the guide and channel for an EPG rule, showing what is on next. */
+function EpgPicker({ form, set }) {
+  const [state, setState] = useState({ busy: false, err: null, channels: null });
+  async function load() {
+    setState({ busy: true, err: null, channels: null });
+    try {
+      const g = await api.epgChannels(form.epg_url);
+      setState({ busy: false, err: null, channels: g.channels });
+    } catch (e) { setState({ busy: false, err: e.message, channels: null }); }
+  }
+  const ch = state.channels?.find((c) => c.id === form.epg_channel);
+  return (
+    <div className="space-y-2 rounded-tile border border-surface-line bg-surface-raised p-3">
+      <Field label="XMLTV guide URL" htmlFor="ru-epg">
+        <div className="flex gap-2">
+          <input id="ru-epg" className="input" type="url" placeholder="https://…/guide.xml" value={form.epg_url}
+                 onChange={(e) => set("epg_url", e.target.value)} />
+          <button type="button" className="btn-ghost btn-sm" disabled={!form.epg_url || state.busy} onClick={load}>
+            {state.busy ? "Loading…" : "Load"}
+          </button>
+        </div>
+      </Field>
+      {state.err && <InlineAlert tone="error">{state.err}</InlineAlert>}
+      {(state.channels || form.epg_channel) && (
+        <Field label="Channel in the guide" htmlFor="ru-epgch">
+          {state.channels ? (
+            <select id="ru-epgch" className="input" value={form.epg_channel} onChange={(e) => set("epg_channel", e.target.value)}>
+              <option value="">Choose…</option>
+              {state.channels.map((c) => <option key={c.id} value={c.id}>{c.name} ({c.id})</option>)}
+            </select>
+          ) : (
+            <input id="ru-epgch" className="input" value={form.epg_channel} onChange={(e) => set("epg_channel", e.target.value)} />
+          )}
+        </Field>
+      )}
+      <Field label="Only programmes whose title contains" htmlFor="ru-epgm" hint="Optional, e.g. News.">
+        <input id="ru-epgm" className="input" value={form.epg_match} onChange={(e) => set("epg_match", e.target.value)} />
+      </Field>
+      {ch?.next?.length > 0 && (
+        <p className="text-micro text-ink-muted">Next: {ch.next.map((p) => `${new Date(p.start).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} ${p.title}`).join(" · ")}</p>
+      )}
+    </div>
+  );
+}
+
+/** The rule's fire URL (API / webhook trigger) with a button to fire it now. */
+function FireLink({ rule, onLog }) {
+  const url = api.fireRuleUrl(rule.id);
+  const [msg, setMsg] = useState(null);
+  async function fire() {
+    try {
+      const o = await api.fireRule(rule.id);
+      setMsg({ tone: "clean", text: `On air at ${new Date(o.start_pdt).toLocaleTimeString()}.` });
+      onLog?.(`fired rule “${rule.name}”`);
+    } catch (e) { setMsg({ tone: "error", text: e.message }); }
+  }
+  return (
+    <div className="mb-2 space-y-1.5 border-b border-surface-line pb-3 pt-1">
+      <p className="field-label">Fire URL · POST, optional JSON body {"{"}"options": {"{"}"title": "…"{"}"}{"}"}</p>
+      <div className="flex items-center gap-2">
+        <code className="evidence min-w-0 flex-1 truncate" title={url}>{url}</code>
+        <CopyButton text={url} />
+        <button type="button" className="btn-ghost btn-sm" onClick={fire}>Fire now</button>
+      </div>
+      {msg && <InlineAlert tone={msg.tone}>{msg.text}</InlineAlert>}
+    </div>
   );
 }

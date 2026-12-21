@@ -13,7 +13,13 @@ class OverlayType(str, Enum):
     TOP_BAND = "top_band"
     BOTTOM_BAND = "bottom_band"
     PIP = "pip"
+    RBAND = "rband"
+    DOUBLE_BOX = "double_box"
     LOGO = "logo"
+    LOWER_THIRD = "lower_third"
+    TICKER = "ticker"
+    CLOCK = "clock"
+    QR = "qr"
 
 
 class VariantInfo(BaseModel):
@@ -138,6 +144,14 @@ class OverlayRule(BaseModel):
     max_per_hour: Optional[int] = Field(default=None, ge=1, le=120)
     enabled: bool = True
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # What puts it on air: "cadence" (every every_s from anchor), "after_break"
+    # (when each ad break ends), "epg" (at programme starts in an XMLTV guide) or
+    # "manual" (only when fired through the API).
+    trigger: str = "cadence"
+    delay_s: float = Field(0.0, ge=0, le=3600)   # after the break end / programme start
+    epg_url: Optional[str] = None
+    epg_channel: Optional[str] = None
+    epg_match: Optional[str] = None               # programme title contains this
 
 
 class RuleRequest(BaseModel):
@@ -157,6 +171,11 @@ class RuleRequest(BaseModel):
     active_until: Optional[datetime] = None
     max_per_hour: Optional[int] = Field(default=None, ge=1, le=120)
     enabled: Optional[bool] = None
+    trigger: Optional[str] = None
+    delay_s: Optional[float] = Field(default=None, ge=0, le=3600)
+    epg_url: Optional[str] = None
+    epg_channel: Optional[str] = None
+    epg_match: Optional[str] = None
 
 
 class CreateOverlayRequest(BaseModel):

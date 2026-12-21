@@ -84,6 +84,9 @@ export const api = {
   updateRule: (ruleId, patch) => req("PUT", `/api/rules/${ruleId}`, patch),
   deleteRule: (ruleId) => req("DELETE", `/api/rules/${ruleId}`),
   ruleOccurrences: (ruleId) => req("GET", `/api/rules/${ruleId}/occurrences`),
+  fireRule: (ruleId, body = {}) => req("POST", `/api/rules/${ruleId}/fire`, body),
+  fireRuleUrl: (ruleId) => absoluteUrl(`${API_BASE}/api/rules/${ruleId}/fire`),
+  epgChannels: (url) => req("GET", `/api/epg/channels?url=${encodeURIComponent(url)}`),
   adBreaks: (id, hours = 24) => req("GET", `/api/channels/${id}/ad-breaks?hours=${hours}`),
 
   // tracking

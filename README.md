@@ -1,7 +1,7 @@
 # TV Plus STUDIO — Instream Overlay
 
-A Transmit.Live-style system that burns **in-stream overlays** (L-band, top band, bottom band,
-PIP) into a **live HLS stream** *without transcoding the whole stream*. Only the segments inside
+A Transmit.Live-style system that burns **in-stream overlays** (L-band, right L, top/bottom band,
+PIP, double box, logo, QR code, lower third, ticker, clock) into a **live HLS stream** *without transcoding the whole stream*. Only the segments inside
 an operator-selected overlay window get transcoded; every other segment is served straight from
 the origin via its absolute URL. The server mirrors the master + child manifests and splices
 the overlaid segments in between `#EXT-X-DISCONTINUITY` markers, preserving
@@ -15,6 +15,7 @@ modeled on and [`docs/architecture.md`](docs/architecture.md) for how it works.
 
 | Document | For |
 |---|---|
+| [`docs/FEATURES.md`](docs/FEATURES.md) | What operators can do: overlay types, library, ad breaks, automation, schedule, tracking, new API |
 | [`SETUP.md`](SETUP.md) | Running it on your own machine — Ubuntu and Windows |
 | [`docs/PRODUCTION_DEPLOYMENT.md`](docs/PRODUCTION_DEPLOYMENT.md) | Deploying dev / stg / prd on EC2 behind an ALB: install, upgrade, rollback, operations |
 | [`docs/INFRA_REQUEST.md`](docs/INFRA_REQUEST.md) | What the infrastructure team provisions: ports, paths, security groups, ALB, RDS |
@@ -107,6 +108,9 @@ Backend routes. Behind nginx (and the Vite proxy) every one is reached under
 | GET  | `/api/channels/{cid}/insights` | viewer sessions + overlay deliveries for a channel |
 | GET  | `/api/health` | database / ffmpeg / ffprobe / free disk; **503** when degraded |
 | WS   | `/ws` | per-segment transcode + overlay lifecycle events |
+
+Automation rules, ad breaks, tracking, the overlay library and more: see the endpoint table in
+[`docs/FEATURES.md`](docs/FEATURES.md#new-api-endpoints).
 
 ### Playback correctness (how the live playlist stays valid)
 

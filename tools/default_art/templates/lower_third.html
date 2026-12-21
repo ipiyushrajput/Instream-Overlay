@@ -1,0 +1,17 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!-- Default LOWER-THIRD plate (1200x300, 4:1). The title and second line are drawn on
+     it by the transcoder, starting 66 px in (22 % of the height), so keep that area
+     clear: an accent bar on the left, a dark panel, a thin rule along the bottom. -->
+<link rel="stylesheet" href="../brand.css">
+<style>
+  .plate { position: relative; width: 1200px; height: 300px; }
+  .accent { position: absolute; left: 0; top: 0; width: 48px; height: 300px; border-radius: 10px 0 0 10px;
+            background: linear-gradient(180deg, #2f6bff, #7b3fe4 55%, #ff3b30); }
+  .panel { position: absolute; left: 48px; top: 0; right: 0; height: 300px; border-radius: 0 22px 22px 0;
+           background: linear-gradient(90deg, rgba(12,14,20,.96) 0%, rgba(19,24,38,.92) 75%, rgba(19,24,38,.80) 100%); }
+  .rule { left: 48px; bottom: 0; right: 22px; height: 5px; }
+</style></head>
+<body data-size="1200x300">
+  <div class="plate"><div class="accent"></div><div class="panel"></div><div class="rule"></div></div>
+</body></html>

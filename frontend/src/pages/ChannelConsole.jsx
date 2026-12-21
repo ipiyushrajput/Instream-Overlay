@@ -11,6 +11,7 @@ import { IconClose, IconEdit } from "../components/ui/icons";
 import EditOverlay from "../EditOverlay.jsx";
 import Automation from "../Automation.jsx";
 import Dashboard from "../Dashboard.jsx";
+import Schedule from "../Schedule.jsx";
 import { humanize } from "../lib/format.js";
 
 // scheduled → blue (orienting), active → clean (on air), finished → neutral,
@@ -48,7 +49,7 @@ export default function ChannelConsole() {
     let alive = true;
     api.getChannel(id).then((c) => alive && setChannel(c)).catch(() => nav("/"));
     const tick = async () => {
-      try { const s = await api.channelStatus(id); if (alive) setStatus(s); } catch { /* */ }
+      try { const s = await api.channelStatus(id); if (alive) setStatus({ ...s, _at: Date.now() }); } catch { /* */ }
     };
     tick(); refreshOverlays(); refreshBreaks();
     const i1 = setInterval(tick, 5000);
@@ -125,10 +126,14 @@ export default function ChannelConsole() {
       />
 
       <PageBody>
-        <Tabs tabs={[{ id: "live", label: "Live" }, { id: "automation", label: "Automation & ad breaks" },
-                     { id: "dashboard", label: "Tracking" }]}
+        <Tabs tabs={[{ id: "live", label: "Live" }, { id: "schedule", label: "Schedule" },
+                     { id: "automation", label: "Automation & ad breaks" }, { id: "dashboard", label: "Tracking" }]}
               value={tab} onChange={setTab} />
         {tab === "dashboard" && <Dashboard channel={channel} onChannel={setChannel} />}
+        {tab === "schedule" && (
+          <Schedule channelId={id} overlays={overlays} breaks={breaks} status={status}
+                    onChange={refreshOverlays} onLog={pushLog} />
+        )}
         {tab === "automation" && (
           <Automation channel={channel} onChannel={setChannel} breaks={breaks} onLog={pushLog} />
         )}

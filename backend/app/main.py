@@ -19,9 +19,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi import Response
 from fastapi.responses import FileResponse, PlainTextResponse
 
-from . import adpolicy, automation, config, db, manifest, retention
+from . import adpolicy, automation, config, db, epg, manifest, retention
 from .adbreaks import AdBreak, BreakTracker
-from .codecs import Layer, SQUEEZE_TYPES, layer_order, video_params_from_variant
+from . import codecs as _codecs
+from .codecs import (ANIMATIONS, LOGO_CORNERS, Layer, SQUEEZE_TYPES, layer_order,
+                     video_params_from_variant)
 from .library import (MAX_UPLOAD_BYTES, TYPES, LibraryError, TypeSpec, library,
                       render_preview, validate_and_store)
 from .models import (Channel, CreateOverlayRelativeRequest, CreateOverlayRequest,
@@ -258,6 +260,7 @@ _ADHOC_SPEC = TypeSpec("custom", "Image", "graphic", "", False, False, "", "")
 async def lifespan(app: FastAPI):
     config.ensure_dirs()
     config.setup_logging()
+    _codecs.TEXT_DIR = config.DATA_DIR / "text"   # operator text for drawtext
     # Refuse to start on missing configuration, naming what is absent, rather
     # than failing later inside a driver with an error that does not say why.
     config.require_settings()
@@ -674,6 +677,64 @@ START_MARGIN_S = 2.0
 MAX_OVERLAY_SECONDS = 6 * 3600
 
 
+_TEXT_LIMITS = {"title": 80, "subtitle": 100, "text": 400, "label": 40, "url": 500}
+
+
+def _clean_options(overlay_type: str, options: Optional[dict]) -> dict:
+    """Type options as stored: known keys only, text trimmed, numbers bounded, a
+    countdown's target turned into a Unix time for the transcoder."""
+    o = dict(options or {})
+    out: dict = {}
+    for k, limit in _TEXT_LIMITS.items():
+        if isinstance(o.get(k), str) and o[k].strip():
+            out[k] = o[k].strip()[:limit]
+    for k, lo, hi in (("size", 0.02, 0.5), ("opacity", 0.05, 1.0), ("width", 0.25, 0.8),
+                      ("speed", 20.0, 600.0), ("tz_offset_minutes", -900.0, 900.0)):
+        if o.get(k) is not None:
+            try:
+                out[k] = min(hi, max(lo, float(o[k])))
+            except (TypeError, ValueError):
+                raise HTTPException(422, f"option {k} must be a number")
+    if o.get("corner") in LOGO_CORNERS:
+        out["corner"] = o["corner"]
+    if o.get("animation") in ANIMATIONS:
+        out["animation"] = o["animation"]
+    if overlay_type == "clock":
+        out["mode"] = "countdown" if o.get("mode") == "countdown" else "clock"
+        if out["mode"] == "countdown":
+            target = o.get("target") or o.get("target_pdt")
+            if target:
+                t = _parse_pdt(str(target))
+                if t is None:
+                    raise HTTPException(422, "the countdown target must be a date and time")
+                out["target"] = t.isoformat()
+                out["target_epoch"] = t.timestamp()
+            elif o.get("target_epoch"):
+                out["target_epoch"] = float(o["target_epoch"])
+            else:
+                raise HTTPException(422, "a countdown needs a target time")
+    if overlay_type == "qr" and out.get("url") and not re.match(r"^(https?://|[\w.-]+\.[a-z]{2,})", out["url"], re.I):
+        raise HTTPException(422, "the QR code link should be a web address")
+    return out
+
+
+def _type_options(overlay_type: str, options: Optional[dict], filename: str,
+                  asset_id: Optional[str]) -> tuple:
+    """(options, image_filename, asset_id) after type-specific handling. A QR overlay
+    with a link gets a code generated for that link instead of the library image."""
+    opts = _clean_options(overlay_type, options)
+    if overlay_type == "qr" and opts.get("url"):
+        import segno
+        digest = hashlib.sha1(opts["url"].encode()).hexdigest()[:16]
+        name = f"qr_{digest}.png"
+        path = config.UPLOAD_DIR / name
+        if not path.exists():
+            segno.make(opts["url"], error="m").save(str(path), scale=20, border=2,
+                                                    dark="#000", light="#fff")
+        return opts, name, None
+    return opts, filename, asset_id
+
+
 def _resolve_art(overlay_type: str, asset_id: Optional[str],
                  image_filename: Optional[str]) -> tuple:
     """(image_filename, asset_id) for a new or edited overlay: a library image by
@@ -825,6 +886,7 @@ async def create_overlay(req: CreateOverlayRequest):
     if not ch or not ch.variants:
         raise HTTPException(404, "channel not found")
     filename, asset_id = _resolve_art(req.overlay_type.value, req.asset_id, req.image_filename)
+    options, filename, asset_id = _type_options(req.overlay_type.value, req.options, filename, asset_id)
     start, end = _aware(req.start_pdt), _aware(req.end_pdt)
     window = await _schedule_window(ch)
     _validate_window(ch, req.overlay_type.value, start, end, window)
@@ -832,7 +894,7 @@ async def create_overlay(req: CreateOverlayRequest):
         id=new_id(), channel_id=req.channel_id, overlay_type=req.overlay_type,
         image_filename=filename, asset_id=asset_id, start_pdt=start, end_pdt=end,
         x_frac=req.x_frac, y_frac=req.y_frac, scale_frac=req.scale_frac,
-        options=dict(req.options or {}))
+        options=options)
     store.add_overlay(overlay)
     log.info("overlay created (exact) id=%s ch=%s type=%s window=%s..%s art=%s",
              overlay.id, overlay.channel_id, overlay.overlay_type.value,
@@ -851,6 +913,7 @@ async def create_overlay_relative(req: CreateOverlayRelativeRequest):
     if not ch or not ch.variants:
         raise HTTPException(404, "channel not found")
     filename, asset_id = _resolve_art(req.overlay_type.value, req.asset_id, req.image_filename)
+    options, filename, asset_id = _type_options(req.overlay_type.value, req.options, filename, asset_id)
     window = await _schedule_window(ch)
     output_edge = datetime.fromisoformat(window["output_edge_pdt"])
     earliest = datetime.fromisoformat(window["earliest_start_pdt"])
@@ -863,7 +926,7 @@ async def create_overlay_relative(req: CreateOverlayRelativeRequest):
         id=new_id(), channel_id=req.channel_id, overlay_type=req.overlay_type,
         image_filename=filename, asset_id=asset_id, start_pdt=start, end_pdt=end,
         x_frac=req.x_frac, y_frac=req.y_frac, scale_frac=req.scale_frac,
-        options=dict(req.options or {}))
+        options=options)
     store.add_overlay(overlay)
     log.info("overlay created (relative) id=%s ch=%s type=%s output_edge=%s "
              "window=%s..%s", overlay.id, overlay.channel_id, overlay.overlay_type.value,
@@ -899,7 +962,10 @@ async def update_overlay(overlay_id: str, req: UpdateOverlayRequest):
         o.image_filename, o.asset_id = _resolve_art(o.overlay_type.value, req.asset_id,
                                                     req.image_filename)
     if req.options is not None:
-        o.options = dict(req.options)
+        o.options, fn, aid = _type_options(o.overlay_type.value, req.options, o.image_filename,
+                                           o.asset_id)
+        if (fn, aid) != (o.image_filename, o.asset_id):
+            o.image_filename, o.asset_id = fn, aid
     if req.enabled is not None:
         o.enabled = req.enabled
     if (start, end) != (o.start_pdt, o.end_pdt):
@@ -960,6 +1026,9 @@ async def delete_overlay(overlay_id: str):
 _HHMM = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d$")
 
 
+TRIGGERS = ("cadence", "after_break", "epg", "manual")
+
+
 def _check_rule(rule: OverlayRule) -> None:
     if not automation.valid_zone(rule.tz):
         raise HTTPException(422, f"unknown time zone {rule.tz!r}")
@@ -968,12 +1037,19 @@ def _check_rule(rule: OverlayRule) -> None:
             raise HTTPException(422, f"times must be HH:MM, got {v!r}")
     if any((not isinstance(d, int)) or d < 0 or d > 6 for d in rule.days):
         raise HTTPException(422, "days are 0 (Monday) to 6 (Sunday)")
-    if rule.duration_s >= rule.every_s:
+    if rule.trigger not in TRIGGERS:
+        raise HTTPException(422, f"trigger must be one of {', '.join(TRIGGERS)}")
+    if rule.trigger == "cadence" and rule.duration_s >= rule.every_s:
         raise HTTPException(422, "the overlay must be shorter than the interval between "
                                  "occurrences")
+    if rule.trigger == "epg":
+        if not (rule.epg_url and re.match(r"^https?://", rule.epg_url) and rule.epg_channel):
+            raise HTTPException(422, "an EPG rule needs the guide's URL (http/https) and a "
+                                     "channel id from it")
     if rule.duration_s > MAX_OVERLAY_SECONDS:
         raise HTTPException(422, "an overlay can last at most 6 hours")
     _resolve_art(rule.overlay_type.value, rule.asset_id, None)
+    rule.options = _clean_options(rule.overlay_type.value, rule.options)
     rule.anchor = _aware(rule.anchor)
     if rule.active_from:
         rule.active_from = _aware(rule.active_from)
@@ -1086,6 +1162,71 @@ async def delete_rule(rule_id: str):
     log.info("rule deleted id=%s (%d upcoming occurrence(s) removed)", rule_id, removed)
     await _broadcast({"type": "rule_changed", "channel_id": rule.channel_id, "rule_id": rule_id})
     return {"ok": True, "removed_occurrences": removed}
+
+
+@app.post("/api/rules/{rule_id}/fire")
+async def fire_rule(rule_id: str, payload: Optional[dict] = None):
+    """Put a rule's overlay on air now (as soon as it can be transcoded) — the API /
+    webhook trigger. Works for any rule, paused or not. The body may override the
+    text for this one airing, e.g. ``{"options": {"title": "GOAL!"}}``, and set
+    ``start_in_seconds`` and ``duration_s``. Ad-break protection still applies."""
+    rule = store.get_rule(rule_id)
+    if rule is None:
+        raise HTTPException(404, "rule not found")
+    ch = store.get_channel(rule.channel_id)
+    if not ch or not ch.variants:
+        raise HTTPException(404, "channel not found")
+    body = payload or {}
+    window = await _schedule_window(ch)
+    earliest = datetime.fromisoformat(window["earliest_start_pdt"])
+    try:
+        start = earliest + timedelta(seconds=max(0.0, float(body.get("start_in_seconds") or 0)))
+        dur = timedelta(seconds=min(MAX_OVERLAY_SECONDS, max(1.0, float(body.get("duration_s") or rule.duration_s))))
+    except (TypeError, ValueError):
+        raise HTTPException(422, "start_in_seconds and duration_s must be numbers")
+    art = _rule_art(rule)
+    if art is None:
+        raise HTTPException(422, "the rule's image is no longer in the library")
+    options, filename, asset_id = _type_options(rule.overlay_type.value,
+                                                {**(rule.options or {}), **(body.get("options") or {})},
+                                                art[0], art[1])
+    other = _clash(ch.id, rule.overlay_type.value, start, start + dur)
+    if other is not None:
+        raise HTTPException(409, {"code": "clash", "overlay_id": other.id,
+                                  "message": f"another squeeze overlay is on air until "
+                                             f"{other.end_pdt.isoformat(timespec='seconds')}"})
+    now = datetime.now(timezone.utc)
+    o = OverlayEvent(id=new_id(), channel_id=ch.id, overlay_type=rule.overlay_type,
+                     image_filename=filename, asset_id=asset_id, start_pdt=start, end_pdt=start + dur,
+                     options=options, rule_id=rule.id, occurrence=-int(now.timestamp() * 1000),
+                     requested_start=start,
+                     history=[{"at": now.isoformat(), "event": "scheduled",
+                               "reason": f"fired through the API (rule \"{rule.name}\")"}])
+    store.add_overlay(o)
+    log.info("rule fired id=%s overlay=%s window=%s..%s", rule.id, o.id, o.start_pdt.isoformat(),
+             o.end_pdt.isoformat())
+    await _broadcast({"type": "overlay_created", "overlay": o.model_dump(mode="json")})
+    await _run_ad_policy(ch, window)
+    return store.get_overlay(o.id) or o
+
+
+@app.get("/api/epg/channels")
+async def epg_channels(url: str):
+    """The channels in an XMLTV guide, with each one's next programmes — for picking
+    the channel when setting up an EPG rule."""
+    if not re.match(r"^https?://", url):
+        raise HTTPException(422, "the guide URL must be http(s)")
+    try:
+        g = await epg.load(app.state.http, url)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"could not load the guide: {exc}")
+    now = datetime.now(timezone.utc)
+    out = []
+    for cid, name in sorted(g.channels.items(), key=lambda kv: kv[1].lower()):
+        nxt = [p for p in g.programmes if p.channel == cid and p.start >= now][:3]
+        out.append({"id": cid, "name": name,
+                    "next": [{"start": p.start.isoformat(), "title": p.title} for p in nxt]})
+    return {"channels": out, "programmes": len(g.programmes)}
 
 
 @app.get("/api/rules/{rule_id}/occurrences")
@@ -1677,7 +1818,7 @@ def _make_overlay_job(channel_id: str, variant_index: int, vp, seg,
             overlay_type=o.overlay_type.value,
             event_offset=(sp - o.start_pdt).total_seconds() if sp else 0.0,
             duration=(o.end_pdt - o.start_pdt).total_seconds(),
-            options=dict(o.options or {})))
+            options=dict(o.options or {}), seg_epoch=sp.timestamp() if sp else None))
     mux_offset = 0.0
     if sp is not None and anchor_pdt is not None:
         mux_offset = max(0.0, (sp - anchor_pdt).total_seconds())
@@ -1782,6 +1923,45 @@ def _rule_art(rule: OverlayRule) -> Optional[tuple]:
         return None
 
 
+def _rule_candidates(rule: OverlayRule, ch: Channel, earliest: datetime) -> list:
+    """[(occurrence number, start)] coming up for a rule, by its trigger. Numbers
+    are stable (the break's or programme's start time), so nothing is made twice."""
+    delay = timedelta(seconds=rule.delay_s or 0.0)
+    if rule.trigger == "cadence":
+        return automation.occurrences(rule, earliest, earliest + automation.horizon(rule))
+    if rule.trigger == "after_break":
+        guard = timedelta(seconds=ch.ad_guard_seconds if ch.protect_ad_breaks else 0.0)
+        out = []
+        for b in _tracker(ch.id).breaks:
+            if b.end is None:
+                continue
+            t = b.end + guard + delay
+            if t >= earliest - timedelta(seconds=30) and automation.in_window(rule, t):
+                out.append((int(b.start.timestamp()), max(t, earliest)))
+        return out[-automation.MAX_AHEAD:]
+    if rule.trigger == "epg" and rule.epg_url:
+        g = epg.cached(rule.epg_url)
+        if g is None:
+            return []
+        until = earliest + timedelta(hours=2)
+        return [(int(p.start.timestamp()), p.start + delay) for p in g.programmes
+                if epg.matches(p, rule.epg_channel or "", rule.epg_match)
+                and earliest <= p.start + delay < until
+                and automation.in_window(rule, p.start + delay)][:automation.MAX_AHEAD]
+    return []   # manual: only fired through the API
+
+
+async def _refresh_guides(ch: Channel) -> None:
+    for rule in store.rules_for_channel(ch.id):
+        if rule.enabled and rule.trigger == "epg" and rule.epg_url:
+            try:
+                await epg.load(app.state.http, rule.epg_url)
+            except Exception as exc:  # noqa: BLE001
+                await tracking.alert(ch.id, "epg_failed", "warning",
+                                     f"Could not load the programme guide for rule "
+                                     f"\"{rule.name}\": {exc}", key=f"{ch.id}:epg:{rule.id}")
+
+
 def _materialize_rules(ch: Channel, earliest: datetime, force: bool = False) -> list:
     """Create each enabled rule's next occurrences (up to automation.MAX_AHEAD
     ahead). An occurrence that would clash is still recorded, as dropped, so the
@@ -1794,7 +1974,7 @@ def _materialize_rules(ch: Channel, earliest: datetime, force: bool = False) -> 
     overlays = store.overlays_for_channel(ch.id)
     now = datetime.now(timezone.utc)
     for rule in store.rules_for_channel(ch.id):
-        if not rule.enabled:
+        if not rule.enabled or rule.trigger == "manual":
             continue
         mine = [o for o in overlays if o.rule_id == rule.id]
         have = {o.occurrence for o in mine}
@@ -1804,7 +1984,7 @@ def _materialize_rules(ch: Channel, earliest: datetime, force: bool = False) -> 
             continue
         art = None
         dur = timedelta(seconds=rule.duration_s)
-        for n, t in automation.occurrences(rule, earliest, earliest + automation.horizon(rule)):
+        for n, t in _rule_candidates(rule, ch, earliest):
             if room <= 0:
                 break
             if n in have:
@@ -1816,12 +1996,16 @@ def _materialize_rules(ch: Channel, earliest: datetime, force: bool = False) -> 
                 if aired >= rule.max_per_hour:
                     continue
             art = art or _rule_art(rule)
+            if art is not None and rule.overlay_type.value == "qr" and (rule.options or {}).get("url"):
+                _, qf, _ = _type_options("qr", rule.options, art[0], art[1])
+                art = (qf, None)
             if art is None:
                 break
             o = OverlayEvent(
                 id=new_id(), channel_id=ch.id, overlay_type=rule.overlay_type,
                 image_filename=art[0], asset_id=art[1], start_pdt=t, end_pdt=t + dur,
-                options=dict(rule.options or {}), rule_id=rule.id, occurrence=n,
+                options=_clean_options(rule.overlay_type.value, rule.options), rule_id=rule.id,
+                occurrence=n,
                 requested_start=t,
                 history=[{"at": now.isoformat(), "event": "scheduled",
                           "reason": f"automation rule \"{rule.name}\""}])
@@ -1862,17 +2046,31 @@ async def _check_delivery(ch: Channel, output_edge: datetime) -> None:
     for r in tracking.for_channel(ch.id):
         if r.proof or not r.aired or r.overlay_id in _proof_tried:
             continue
-        seqs = sorted(r.aired)
-        seq = seqs[1] if len(seqs) > 2 else seqs[0]
+        # Take the frame 1 s after the overlay is fully in (past its fade or slide),
+        # in whichever aired segment contains that moment.
+        o = store.get_overlay(r.overlay_id)
+        want = (o.start_pdt + timedelta(seconds=1.0)) if o else None
+        seq, off = None, 1.0
+        for sq in sorted(r.aired):
+            pdt, dur, _ = r.aired[sq]
+            sp = _parse_pdt(pdt)
+            if sp is None:
+                continue
+            if want is None or sp + timedelta(seconds=dur or 0) > want:
+                seq = sq
+                off = max(0.1, min((dur or 2.0) - 0.1, (want - sp).total_seconds() if want else 1.0))
+                break
+        if seq is None:
+            continue   # the right segment has not aired yet
         _, dur, comp = r.aired[seq]
         f = pool.segment_path(ch.id, 0, comp, seq)
         if not f.exists():
             # Not written yet for the newest seq, or already swept: try once more later.
-            if len(seqs) >= 3 or output_edge - (r.air_window()[1] or output_edge) > timedelta(minutes=5):
+            if output_edge - (r.air_window()[1] or output_edge) > timedelta(minutes=5):
                 _proof_tried.add(r.overlay_id)
             continue
         _proof_tried.add(r.overlay_id)
-        if await capture_proof(f, r.overlay_id, offset_s=min(2.0, max(0.0, (dur or 2.0) / 2))):
+        if await capture_proof(f, r.overlay_id, offset_s=off):
             tracking.mark(r.overlay_id, proof=True)
         break
 
@@ -1899,6 +2097,8 @@ async def _prewarm_channel(ch: Channel) -> None:
     origin_edge = _live_edge_pdt(pl0)
     if origin_edge is not None:
         output_edge = _output_edge(ch, origin_edge, pl0.target_duration)
+        if time.monotonic() - _last_materialize.get(ch.id, 0.0) >= MATERIALIZE_INTERVAL:
+            await _refresh_guides(ch)
         for o in _materialize_rules(ch, _earliest_from(ch, output_edge)):
             await _broadcast({"type": "overlay_dropped" if o.outcome else "overlay_created",
                               "overlay": o.model_dump(mode="json")})

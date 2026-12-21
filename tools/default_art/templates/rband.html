@@ -1,0 +1,50 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!-- Default RIGHT-HAND L: the L-band mirrored. Video squeezes into the transparent
+     top-left pocket (1460x780); the panel runs down the right and across the bottom. -->
+<link rel="stylesheet" href="../brand.css">
+<style>
+  .side { left: 1466px; top: 0; width: 454px; height: 780px; background: linear-gradient(180deg, #0c0e14, #0a0b10); padding: 44px 40px 0 46px; }
+  .bottom { left: 0; top: 786px; width: 1920px; height: 294px; background: #13151c; }
+  .vrule { position: absolute; left: 1460px; top: 0; width: 6px; height: 786px; background: linear-gradient(180deg, #2f6bff, #7b3fe4 60%, #ff3b30); }
+  .hrule { left: 0; top: 780px; width: 1920px; height: 6px; background: linear-gradient(90deg, #ff3b30, #7b3fe4 45%, #2f6bff); }
+  .lockup img { height: 76px; }
+  .lockup { align-items: flex-start; }
+  .lockup .word { font-size: 31px; text-align: left; }
+  .hr { height: 2px; background: #fff; margin: 14px 0 22px; width: 370px; }
+  .kicker { color: var(--red); font-weight: 700; font-size: 21px; letter-spacing: .12em; }
+  ul { list-style: none; margin-top: 26px; }
+  li { font-size: 29px; font-weight: 500; margin-bottom: 12px; display: flex; align-items: center; gap: 16px; }
+  li::before { content: ""; width: 12px; height: 12px; border-radius: 50%; background: var(--blue); }
+  .scan { position: absolute; left: 46px; right: 24px; bottom: 26px; display: flex; gap: 18px; align-items: center; }
+  .scan .card { flex: none; width: 150px; height: 150px; background: #fff; border-radius: 14px; padding: 14px; }
+  .scan .card img { width: 100%; height: 100%; image-rendering: pixelated; }
+  .scan p { font-size: 23px; line-height: 1.15; }
+  .scan b { color: var(--blue); font-size: 29px; display: block; }
+  .scan small { color: var(--muted); font-size: 15px; display: block; margin-top: 4px; }
+  .head { position: absolute; left: 70px; top: 60px; font-weight: 700; font-size: 66px; line-height: 1.12; letter-spacing: -0.01em; }
+  .head span { color: var(--blue); display: block; }
+  .facts { position: absolute; left: 70px; top: 232px; color: var(--muted); font-size: 25px; letter-spacing: .06em; display: flex; gap: 46px; }
+  .badge { position: absolute; left: 1080px; top: 68px; width: 300px; height: 150px; background: var(--red); border-radius: 20px; text-align: center; padding-top: 6px; }
+  .badge b { font-size: 64px; font-weight: 800; display: block; line-height: 1.1; }
+  .badge span { font-size: 25px; font-weight: 500; }
+</style></head>
+<body>
+<div class="canvas">
+  <div class="panel side">
+    <div class="mark-lockup lockup"><img src="../mark.svg" alt=""><div class="word">Samsung<br>TV Plus</div></div>
+    <div class="hr"></div>
+    <div class="kicker">NOW STREAMING FREE</div>
+    <ul><li>News</li><li>Sports</li><li>Movies</li><li>Kids</li></ul>
+    <div class="scan"><div class="card"><img src="qr_tvplus.svg" alt=""></div>
+      <p>Scan to<b>watch free</b><small>on any Samsung device</small></p></div>
+  </div>
+  <div class="vrule"></div>
+  <div class="panel bottom">
+    <div class="head">The best of TV.<span>All for free.</span></div>
+    <div class="facts"><span>4,300+ FREE CHANNELS</span><span>NO SUBSCRIPTION</span></div>
+    <div class="badge"><b>FREE</b><span>No fees. Ever.</span></div>
+  </div>
+  <div class="rule hrule"></div>
+</div>
+</body></html>

@@ -1,0 +1,42 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!-- Default DOUBLE BOX: the art fills the frame behind the video. The programme plays
+     in the large box on the left (60,208 1180x664); the promo sits in the box beside it. -->
+<link rel="stylesheet" href="../brand.css">
+<style>
+  .bg { position: absolute; inset: 0; background: radial-gradient(1200px 800px at 20% 40%, #1a2a52 0%, #0c0e14 60%), #0c0e14; }
+  .frame { position: absolute; left: 54px; top: 202px; width: 1192px; height: 676px; border: 6px solid var(--blue); border-radius: 6px; background: #050608; }
+  .label { position: absolute; left: 60px; top: 146px; font-weight: 700; font-size: 30px; letter-spacing: .04em; display: flex; align-items: center; gap: 14px; }
+  .label::before { content: ""; width: 20px; height: 20px; border-radius: 50%; background: var(--red); }
+  .lockup { position: absolute; left: 60px; top: 30px; flex-direction: row; gap: 16px; }
+  .lockup img { height: 72px; }
+  .lockup .word { text-align: left; font-size: 28px; }
+  .box { position: absolute; left: 1300px; top: 202px; width: 560px; height: 676px; background: linear-gradient(180deg, #151a29, #0d1018); border-radius: 18px; padding: 44px 40px; }
+  .kicker { color: var(--red); font-weight: 700; font-size: 20px; letter-spacing: .12em; }
+  .head { margin-top: 18px; font-weight: 700; font-size: 58px; line-height: 1.1; letter-spacing: -0.01em; }
+  .head span { color: var(--blue); display: block; }
+  .facts { margin-top: 18px; color: var(--muted); font-size: 22px; letter-spacing: .05em; line-height: 1.6; }
+  .row { position: absolute; left: 40px; bottom: 40px; display: flex; gap: 22px; align-items: center; }
+  .card { width: 170px; height: 170px; background: #fff; border-radius: 14px; padding: 16px; }
+  .card img { width: 100%; height: 100%; image-rendering: pixelated; }
+  .badge { width: 270px; height: 170px; background: var(--red); border-radius: 18px; text-align: center; padding-top: 22px; }
+  .badge b { font-size: 62px; font-weight: 800; display: block; line-height: 1.1; }
+  .badge span { font-size: 23px; font-weight: 500; }
+  .rule { left: 0; bottom: 0; width: 1920px; height: 6px; }
+</style></head>
+<body>
+<div class="canvas">
+  <div class="bg"></div>
+  <div class="mark-lockup lockup"><img src="../mark.svg" alt=""><div class="word">Samsung<br>TV Plus</div></div>
+  <div class="label">NOW PLAYING</div>
+  <div class="frame"></div>
+  <div class="box">
+    <div class="kicker">NOW STREAMING FREE</div>
+    <div class="head">The best of TV.<span>All for free.</span></div>
+    <div class="facts">4,300+ FREE CHANNELS<br>NO SUBSCRIPTION</div>
+    <div class="row"><div class="card"><img src="qr_tvplus.svg" alt=""></div>
+      <div class="badge"><b>FREE</b><span>No fees. Ever.</span></div></div>
+  </div>
+  <div class="rule"></div>
+</div>
+</body></html>

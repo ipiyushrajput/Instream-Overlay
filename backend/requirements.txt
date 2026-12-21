@@ -10,3 +10,5 @@ python-dotenv==1.0.1
 alembic==1.13.2
 # IANA time zones for automation rules (Windows ships none).
 tzdata==2025.2
+# QR codes for the QR overlay type (pure Python, no imaging library).
+segno==1.6.1

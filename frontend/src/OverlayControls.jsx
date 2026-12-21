@@ -2,16 +2,11 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "./api.js";
 import { Card, CardHeader, Field, InlineAlert, SegmentedControl, cx } from "./components/ui";
-import { LOGO_CORNERS } from "./lib/overlayTypes.js";
 import { TypeDiagram } from "./pages/Library.jsx";
+import TypeOptions, { defaultOptions, optionsError, serializeOptions } from "./TypeOptions.jsx";
 
-// Times are entered and shown in the browser's own time zone; the server works in
-// stream time (PROGRAM-DATE-TIME), which is an absolute instant, so the two meet in UTC.
-export const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
-const pad = (n) => String(n).padStart(2, "0");
-export const toLocalInput = (d) =>
-  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-export const fmtTime = (d) => (d ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—");
+export { TZ, toLocalInput, fmtTime } from "./lib/format.js";
+import { TZ, toLocalInput, fmtTime } from "./lib/format.js";
 
 const MODES = [
   { value: "after", label: "After N seconds" },
@@ -24,9 +19,7 @@ export default function OverlayControls({ channelId, playheadPdt, onChange, onLo
   const [type, setType] = useState("lband");
   const [assets, setAssets] = useState([]);
   const [assetId, setAssetId] = useState(null);
-  const [corner, setCorner] = useState("top_right");
-  const [size, setSize] = useState(0.08);
-  const [opacity, setOpacity] = useState(1);
+  const [opts, setOpts] = useState(defaultOptions("lband"));
   const [mode, setMode] = useState("after");
   const [afterS, setAfterS] = useState(20);
   const [exact, setExact] = useState("");
@@ -39,6 +32,7 @@ export default function OverlayControls({ channelId, playheadPdt, onChange, onLo
   const [ok, setOk] = useState("");
 
   useEffect(() => { api.overlayTypes().then(setTypes).catch(() => {}); }, []);
+  useEffect(() => { setOpts(defaultOptions(type)); }, [type]);
   useEffect(() => {
     let alive = true;
     api.listAssets(type).then((list) => {
@@ -84,7 +78,9 @@ export default function OverlayControls({ channelId, playheadPdt, onChange, onLo
     setErr(null); setOk("");
     if (!start || Number.isNaN(start.getTime())) { setErr({ message: "Choose when the overlay should start." }); return; }
     if (!(Number(duration) > 0)) { setErr({ message: "The duration must be more than 0 seconds." }); return; }
-    const options = type === "logo" ? { corner, size, opacity } : {};
+    const oerr = optionsError(type, opts);
+    if (oerr) { setErr({ message: oerr }); return; }
+    const options = serializeOptions(type, opts);
     try {
       setBusy(true);
       const o = await api.createAbsolute({
@@ -113,7 +109,7 @@ export default function OverlayControls({ channelId, playheadPdt, onChange, onLo
       <div className="card-pad space-y-4">
         <div>
           <p className="field-label">Type</p>
-          <div className="grid grid-cols-5 gap-2">
+          <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
             {types.map((t) => (
               <button type="button" key={t.key} className={tile(type === t.key)} onClick={() => setType(t.key)}
                       aria-pressed={type === t.key} title={t.description}>
@@ -138,20 +134,7 @@ export default function OverlayControls({ channelId, playheadPdt, onChange, onLo
           <p className="mt-1 text-micro text-ink-muted">Add or change images on the <Link className="text-brand-600 hover:underline" to="/overlays">Overlays</Link> page.</p>
         </div>
 
-        {type === "logo" && (
-          <div className="space-y-2 rounded-tile border border-surface-line bg-surface-raised p-3">
-            <p className="field-label">Logo position</p>
-            <SegmentedControl options={LOGO_CORNERS} value={corner} onChange={setCorner} ariaLabel="Logo corner" />
-            <div className="grid grid-cols-2 gap-3">
-              <Field label={`Size · ${Math.round(size * 100)} %`} htmlFor="lg-size">
-                <input id="lg-size" type="range" min="0.04" max="0.25" step="0.01" value={size} onChange={(e) => setSize(Number(e.target.value))} className="w-full" />
-              </Field>
-              <Field label={`Opacity · ${Math.round(opacity * 100)} %`} htmlFor="lg-op">
-                <input id="lg-op" type="range" min="0.2" max="1" step="0.05" value={opacity} onChange={(e) => setOpacity(Number(e.target.value))} className="w-full" />
-              </Field>
-            </div>
-          </div>
-        )}
+        <TypeOptions type={type} value={opts} onChange={setOpts} idPrefix="ov" />
 
         <div className="space-y-2">
           <p className="field-label">When</p>
