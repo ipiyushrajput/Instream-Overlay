@@ -29,6 +29,7 @@ export default function ChannelConsole() {
   const [playheadPdt, setPlayheadPdt] = useState(null);
   const [log, setLog] = useState([]);
   const [editing, setEditing] = useState(null);
+  const [showAll, setShowAll] = useState(false);
   const [tab, setTab] = useState("live");
   const [breaks, setBreaks] = useState([]);
   const wsRef = useRef(null);
@@ -108,6 +109,11 @@ export default function ChannelConsole() {
   }
   const stopped = channel.status === "stopped";
   const liveOn = !stopped && !!status?.live_edge_pdt;
+  // Upcoming and on-air overlays, then the 10 most recent finished ones.
+  const live = overlays.filter((o) => o.status === "scheduled" || o.status === "active");
+  const done = overlays.filter((o) => o.status !== "scheduled" && o.status !== "active");
+  const shown = showAll ? overlays : [...done.slice(-10), ...live];
+  const hiddenCount = overlays.length - shown.length;
 
   return (
     <div>
@@ -142,14 +148,14 @@ export default function ChannelConsole() {
         {/* Dual preview: input origin (left) vs our overlaid output (right) */}
         <div className="grid gap-4 lg:grid-cols-2">
           <Card>
-            <CardHeader title="Input" subtitle="The origin, untouched" />
+            <CardHeader title="Input" />
             <div className="space-y-3 px-5 pb-4">
               <Player src={channel.master_url} />
               <p className="evidence truncate" title={channel.master_url}>{channel.master_url}</p>
             </div>
           </Card>
           <Card>
-            <CardHeader title="Output" subtitle="Overlays burned in"
+            <CardHeader title="Output"
                         actions={<a className="btn-quiet" href={outputUrl} target="_blank" rel="noreferrer">Open ↗</a>} />
             <div className="space-y-3 px-5 pb-4">
               <Player src={outputUrl} onError={() => {}} onClock={setPlayheadPdt} />
@@ -179,7 +185,7 @@ export default function ChannelConsole() {
                         tone={status.active_overlays ? "clean" : "default"} />
 <ClockTile label={status.in_ad_break ? (status.ad_break?.end ? "In ad break · until" : "In ad break") : "Next ad break"}
                        iso={status.in_ad_break ? status.ad_break?.end : status.next_ad_break?.start}
-                       fallback={status.in_ad_break ? "open" : "—"}
+                       fallback={status.in_ad_break ? "open" : "-"}
                        tone={status.in_ad_break ? "pink" : "default"} />
           </div>
         )}
@@ -187,23 +193,26 @@ export default function ChannelConsole() {
         <div className="grid gap-4 xl:grid-cols-[3fr_2fr]">
           <div className="min-w-0 space-y-4">
             <Card>
-              <CardHeader title="Scheduled overlays"
-                          subtitle={`${overlays.length} on this channel`} />
+              <CardHeader title={`Overlays · ${overlays.length}`}
+                          actions={hiddenCount > 0 || showAll ? (
+                            <button className="btn-quiet" onClick={() => setShowAll(!showAll)}>
+                              {showAll ? "Recent" : `All ${overlays.length}`}
+                            </button>) : null} />
               {overlays.length === 0 ? (
                 <><div className="card-divider" />
-                  <EmptyState title="None yet" detail="Add one with the panel on the right." /></>
+                  <EmptyState title="None yet" /></>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="table">
                     <thead><tr><th>Status</th><th>Type</th><th>Window</th><th>Delivered</th><th /></tr></thead>
                     <tbody>
-                      {overlays.map((o) => (
+                      {shown.map((o) => (
                         <tr key={o.id}>
                           <td><span className={STATUS_CHIP[o.status] || "chip-neutral"}>{o.status}</span></td>
                           <td>
                             <div className="flex items-center gap-2">
                               <img className="h-7 w-12 rounded-[3px] bg-ink object-contain"
-                                   src={`${API_BASE}/uploads/${encodeURIComponent(o.image_filename)}`} alt="" />
+                                   src={api.artThumbUrl(o.image_filename)} alt="" />
                               <span className="whitespace-nowrap font-semibold capitalize">{o.overlay_type.replace("_", " ")}</span>
                             </div>
                           </td>
@@ -211,7 +220,7 @@ export default function ChannelConsole() {
                             <span className="mono">{fmt(o.start_pdt)} → {fmt(o.end_pdt)}</span>
                             <OverlayNotes o={o} />
                           </td>
-                          <td className="mono text-ink-muted">{o.injected_count > 0 ? `${o.injected_count} seg` : "—"}</td>
+                          <td className="mono text-ink-muted">{o.injected_count > 0 ? `${o.injected_count} seg` : "-"}</td>
                           <td className="whitespace-nowrap text-right">
                             {o.status === "scheduled" && (
                               <button className="btn-quiet" aria-label="Move or retime overlay" title="Move or retime"
@@ -237,9 +246,9 @@ export default function ChannelConsole() {
             <OverlayControls channelId={id} playheadPdt={playheadPdt}
                              onChange={refreshOverlays} onLog={pushLog} />
             <Card>
-              <CardHeader title="Activity" subtitle="Transcode and overlay events from the WebSocket" />
+              <CardHeader title="Activity" />
               <div className="px-5 pb-4">
-                <pre className="evidence manifest-pane max-h-[320px] whitespace-pre-wrap">{log.join("\n") || "—"}</pre>
+                <pre className="evidence manifest-pane max-h-[320px] whitespace-pre-wrap">{log.join("\n") || "-"}</pre>
               </div>
             </Card>
           </div>
@@ -254,11 +263,11 @@ export default function ChannelConsole() {
   );
 }
 
-function fmt(iso) { if (!iso) return "—"; try { return new Date(iso).toLocaleTimeString(); } catch { return iso; } }
+function fmt(iso) { if (!iso) return "-"; try { return new Date(iso).toLocaleTimeString(); } catch { return iso; } }
 
 /** Why an overlay is where it is: automation, ad-break delays, cut short, replays. */
 function OverlayNotes({ o }) {
-  const notes = (o.history || []).filter((h) => h.event !== "scheduled" && h.event !== "edited");
+  const notes = (o.history || []).filter((h) => !["scheduled", "edited", "replay"].includes(h.event));
   const last = notes[notes.length - 1];
   if (!o.rule_id && !o.replay_of && !last) return null;
   return (
@@ -266,10 +275,9 @@ function OverlayNotes({ o }) {
       {o.rule_id && <span className="chip-neutral">auto</span>}
       {o.replay_of && <span className="chip-violet">replay</span>}
       {last && (
-        <span title={notes.map((h) => `${EVENT_LABEL[h.event] || h.event}: ${humanize(h.reason)}`).join("\n")}>
+        <span className="chip-neutral cursor-help"
+              title={notes.map((h) => `${EVENT_LABEL[h.event] || h.event}: ${humanize(h.reason)}`).join("\n")}>
           {EVENT_LABEL[last.event] || last.event}
-          {last.from && last.to && last.event !== "ended_early" ? ` from ${fmt(last.from)}` : ""}
-          {" · "}{humanize(last.reason)}
         </span>
       )}
     </div>
@@ -278,7 +286,7 @@ function OverlayNotes({ o }) {
 
 /** A metric tile for a clock time: the digits at the normal metric size, AM/PM as a
  *  small suffix like the units on the other tiles, so it fits on one line. */
-function ClockTile({ label, iso, fallback = "—", tone = "default" }) {
+function ClockTile({ label, iso, fallback = "-", tone = "default" }) {
   if (!iso) return <MetricTile label={label} value={fallback} tone={tone} />;
   const parts = new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
     .split(" ");

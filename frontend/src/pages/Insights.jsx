@@ -8,7 +8,7 @@ import { Card, CardHeader, EmptyState, LiveChip, MetricTile, Spinner } from "../
    secondary emphasis, pink marks intervention. Chips are the kit's own. */
 const TYPE_CHIP = { lband: "chip-blue", top_band: "chip-violet", bottom_band: "chip-clean", pip: "chip-pink" };
 
-function fmt(iso) { if (!iso) return "—"; try { return new Date(iso).toLocaleString(); } catch { return iso; } }
+function fmt(iso) { if (!iso) return "-"; try { return new Date(iso).toLocaleString(); } catch { return iso; } }
 
 /** A small figure inside a channel card: the MetricTile type scale without its card. */
 function Stat({ label, value, small }) {
@@ -39,7 +39,6 @@ export default function Insights() {
   return (
     <div>
       <PageHeader title="Insights"
-                  subtitle="Viewer sessions and overlay delivery, per channel."
                   actions={<button className="btn-ghost btn-sm" onClick={refresh}>Refresh</button>} />
       <PageBody>
         <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
@@ -51,7 +50,7 @@ export default function Insights() {
 
         {loading && <div className="flex justify-center py-10"><Spinner label="Loading insights" /></div>}
         {!loading && rows.length === 0 && (
-          <Card><EmptyState title="No channels yet" detail="Register one to start collecting insights." /></Card>
+          <Card><EmptyState title="No channels yet" /></Card>
         )}
 
         {rows.map((r) => {

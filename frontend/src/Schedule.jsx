@@ -35,7 +35,7 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
   const [span, setSpan] = useState(60);                 // minutes shown
   const [anchor, setAnchor] = useState(null);           // left edge (ms); null = follow now
   const [now, setNow] = useState(Date.now());
-  const [drag, setDrag] = useState(null);               // {id, dx, startX}
+  const [drag, setDrag] = useState(null);               // {id, mode, dx, startX}
   const [msg, setMsg] = useState(null);
   const [width, setWidth] = useState(900);
   const wrap = useRef(null);
@@ -72,13 +72,21 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
   const movable = (o) => o.status === "scheduled" && earliest != null && o.s > earliest;
   const snapMs = span <= 60 ? 1000 : span <= 180 ? 5000 : 15000;
   const shift = (o) => (drag?.id === o.id ? Math.round(drag.dx / pxPerMs / snapMs) * snapMs : 0);
+  // The window being dragged: moved, or one edge resized (at least 1 s long).
+  const span_ = (o) => {
+    const d = shift(o);
+    if (drag?.id !== o.id || !d) return [o.s, o.e];
+    if (drag.mode === "start") return [Math.min(o.s + d, o.e - 1000), o.e];
+    if (drag.mode === "end") return [o.s, Math.max(o.e + d, o.s + 1000)];
+    return [o.s + d, o.e + d];
+  };
 
   // Live clash check while dragging: a squeeze may not overlap another squeeze.
   let clash = null;
   if (drag) {
     const o = items.find((i) => i.id === drag.id);
     if (o) {
-      const s = o.s + shift(o), e = o.e + shift(o);
+      const [s, e] = span_(o);
       if (SQUEEZE.has(o.overlay_type)) {
         clash = items.find((x2) => x2.id !== o.id && SQUEEZE.has(x2.overlay_type) && x2.s < e && x2.e > s) || null;
       }
@@ -87,10 +95,11 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
     }
   }
 
-  function onDown(e, o) {
+  function onDown(e, o, mode = "move") {
     if (!movable(o)) return;
+    e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
-    setDrag({ id: o.id, dx: 0, startX: e.clientX });
+    setDrag({ id: o.id, mode, dx: 0, startX: e.clientX });
     setMsg(null);
   }
   function onMove(e) {
@@ -99,13 +108,18 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
   async function onUp(o) {
     if (!drag || drag.id !== o.id) return;
     const ms = shift(o);
+    const [s, e] = span_(o);
+    const mode = drag.mode;
     setDrag(null);
     if (Math.abs(ms) < 1000) return;
-    const start = new Date(o.s + ms);
+    const patch = mode === "end" ? { end_pdt: new Date(e).toISOString() }
+      : mode === "start" ? { start_pdt: new Date(s).toISOString(), end_pdt: new Date(e).toISOString() }
+      : { start_pdt: new Date(s).toISOString() };
     try {
-      const u = await api.updateOverlay(o.id, { start_pdt: start.toISOString() });
-      onLog?.(`moved ${typeName(o.overlay_type)} to ${new Date(u.start_pdt).toLocaleTimeString()}`);
-      setMsg({ tone: "clean", text: `Moved to ${new Date(u.start_pdt).toLocaleTimeString()}.` });
+      const u = await api.updateOverlay(o.id, patch);
+      const t = (iso) => new Date(iso).toLocaleTimeString();
+      onLog?.(`${typeName(o.overlay_type)} now ${t(u.start_pdt)} - ${t(u.end_pdt)}`);
+      setMsg({ tone: "clean", text: `${t(u.start_pdt)} - ${t(u.end_pdt)}` });
       onChange?.();
     } catch (err) {
       setMsg({ tone: "error", text: err.message });
@@ -118,8 +132,8 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
   const fmtTick = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
   const block = (o) => {
-    const dx = shift(o) * pxPerMs;
-    const w = Math.max(6, (o.e - o.s) * pxPerMs);
+    const [bs, be] = span_(o);
+    const w = Math.max(6, (be - bs) * pxPerMs);
     const isDrag = drag?.id === o.id;
     const tone = o.status === "active" ? "bg-spectrum text-white"
       : o.status === "scheduled" ? "bg-brand-600 text-white"
@@ -130,11 +144,18 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
            className={cx("absolute flex items-center overflow-hidden whitespace-nowrap rounded-[6px] px-1.5 text-[11px] font-semibold capitalize",
              tone, movable(o) ? "cursor-grab touch-none" : "cursor-default",
              isDrag && (clash ? "ring-2 ring-pink-500" : "ring-2 ring-brand-300"), isDrag && "z-10 cursor-grabbing opacity-90")}
-           style={{ left: x(o.s) + dx, width: w, top: o.row * ROW_H + 4, height: ROW_H - 8 }}
-           title={`${typeName(o.overlay_type)} · ${new Date(o.s).toLocaleTimeString()} – ${new Date(o.e).toLocaleTimeString()} · ${o.status}${movable(o) ? " · drag to move" : ""}`}
+           style={{ left: x(bs), width: w, top: o.row * ROW_H + 4, height: ROW_H - 8 }}
+           title={`${typeName(o.overlay_type)} · ${new Date(bs).toLocaleTimeString()} - ${new Date(be).toLocaleTimeString()}`}
+           data-movable={movable(o) ? "1" : undefined}
            onPointerDown={(e) => onDown(e, o)} onPointerMove={onMove} onPointerUp={() => onUp(o)}
            onPointerCancel={() => setDrag(null)}>
-        {w > 40 && <span className="truncate">{typeName(o.overlay_type)}{o.rule_id ? " · auto" : ""}</span>}
+        {w > 40 && <span className="pointer-events-none truncate">{typeName(o.overlay_type)}{o.rule_id ? " · auto" : ""}</span>}
+        {movable(o) && w > 14 && ["start", "end"].map((edge) => (
+          <span key={edge} data-edge={edge} aria-label={edge === "start" ? "Change start" : "Change end"}
+                className={cx("absolute inset-y-0 w-2 cursor-ew-resize hover:bg-white/30", edge === "start" ? "left-0" : "right-0")}
+                onPointerDown={(e) => onDown(e, o, edge)} onPointerMove={onMove} onPointerUp={() => onUp(o)}
+                onPointerCancel={() => setDrag(null)} />
+        ))}
       </div>
     );
   };
@@ -142,7 +163,7 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
   const lane = (label, rows, children, hint) => (
     <div className="flex border-t border-surface-line">
       <div className="w-28 shrink-0 px-3 py-2 text-micro font-semibold uppercase tracking-[0.06em] text-ink-muted">
-        {label}{hint && <div className="mt-0.5 font-normal normal-case tracking-normal">{hint}</div>}
+        {label}
       </div>
       <div className="relative flex-1 overflow-hidden" style={{ height: rows * ROW_H }}>{children}</div>
     </div>
@@ -150,7 +171,7 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
 
   return (
     <Card>
-      <CardHeader title="Schedule" subtitle="Every overlay on this channel by stream time. Drag an upcoming overlay to move it."
+      <CardHeader title="Schedule"
                   actions={
                     <div className="flex flex-wrap items-center gap-2">
                       <SegmentedControl options={RANGES} value={span} onChange={setSpan} ariaLabel="Zoom" />
@@ -162,9 +183,9 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
       <div className="px-5 pb-4">
         {drag && clash && (
           <InlineAlert tone="warn">
-            {clash.tooEarly ? "Too soon: that start can no longer be transcoded in time."
-              : clash.inBreak ? "That lands in an ad break; it will be delayed until the break ends."
-              : `Clashes with the ${typeName(clash.overlay_type)} at ${new Date(clash.s).toLocaleTimeString()}: only one squeeze layout can be on air at a time.`}
+            {clash.tooEarly ? "Too soon to transcode"
+              : clash.inBreak ? "In an ad break, will wait"
+              : `Clashes with ${typeName(clash.overlay_type)} at ${new Date(clash.s).toLocaleTimeString()}`}
           </InlineAlert>
         )}
         {msg && !drag && <InlineAlert tone={msg.tone}>{humanize(msg.text)}</InlineAlert>}
@@ -178,8 +199,8 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
             </div>
           </div>
           <div className="relative">
-            {lane("Squeeze", sRows, squeezes.map(block), "one at a time")}
-            {lane("Graphics", gRows, graphics.map(block), "can stack")}
+            {lane("Squeeze", sRows, squeezes.map(block))}
+            {lane("Graphics", gRows, graphics.map(block))}
             {lane("Ad breaks", 1, ads.map((b) => (
               <div key={b.id} className="tl-ad absolute" title={`Ad break · ${b.source}`}
                    style={{ left: x(b.s), width: Math.max(3, (b.e - b.s) * pxPerMs), top: 4, height: ROW_H - 8 }}>
@@ -189,17 +210,17 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
             {/* Guides: grid lines, what viewers see now, and the earliest movable start. */}
             <div className="pointer-events-none absolute inset-y-0 left-28 right-0">
               {ticks.map((t) => <div key={t} className="absolute inset-y-0 w-px bg-surface-line/70" style={{ left: x(t) }} />)}
-              {earliest && <div className="absolute inset-y-0 w-px border-l border-dashed border-violet-500" style={{ left: x(earliest) }} title="Earliest start that can still be transcoded" />}
+              {earliest && <div className="absolute inset-y-0 w-px border-l border-dashed border-violet-500" style={{ left: x(earliest) }} title="Earliest start" />}
               <div className="absolute inset-y-0 w-0.5 bg-pink-500" style={{ left: x(streamNow) }} title="On air now" />
             </div>
           </div>
         </div>
         <div className="mt-2 flex flex-wrap gap-4 text-micro text-ink-muted">
-          <span><span className="mr-1 inline-block h-2.5 w-2.5 rounded-sm bg-brand-600 align-middle" />Upcoming (drag to move)</span>
+          <span><span className="mr-1 inline-block h-2.5 w-2.5 rounded-sm bg-brand-600 align-middle" />Upcoming</span>
           <span><span className="mr-1 inline-block h-2.5 w-2.5 rounded-sm bg-spectrum align-middle" />On air</span>
           <span><span className="mr-1 inline-block h-2.5 w-2.5 rounded-sm bg-surface-sunken align-middle ring-1 ring-surface-line" />Done</span>
           <span><span className="mr-1 inline-block h-0.5 w-3 bg-pink-500 align-middle" />On air now</span>
-          <span><span className="mr-1 inline-block h-3 w-0 border-l border-dashed border-violet-500 align-middle" />Earliest movable start</span>
+          <span><span className="mr-1 inline-block h-3 w-0 border-l border-dashed border-violet-500 align-middle" />Earliest start</span>
         </div>
       </div>
     </Card>

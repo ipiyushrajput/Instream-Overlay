@@ -28,12 +28,10 @@ export default function Register() {
 
   return (
     <div>
-      <PageHeader title="Register a channel"
-                  subtitle="Point the console at an HLS origin; its manifests are mirrored and overlays splice in." />
+      <PageHeader title="Register a channel" />
       <PageBody>
         <Card className="max-w-xl">
-          <CardHeader title="Origin"
-                      subtitle="The channel is saved and stays in your list even after you stop ingestion." />
+          <CardHeader title="Origin" />
           <div className="card-divider" />
           <form className="card-pad space-y-4"
                 onSubmit={(e) => { e.preventDefault(); register(); }}>
@@ -41,13 +39,13 @@ export default function Register() {
               <input id="ch-name" className="input" value={name}
                      onChange={(e) => setName(e.target.value)} placeholder="e.g. Samsung Wildlife" />
             </Field>
-            <Field label="HLS master manifest URL (origin)" htmlFor="ch-url">
+            <Field label="HLS master URL" htmlFor="ch-url">
               <input id="ch-url" className="input-mono" value={masterUrl}
                      onChange={(e) => setMasterUrl(e.target.value)}
                      placeholder="https://cdn…/stream.m3u8" />
             </Field>
             <button type="submit" className="btn-primary w-full" disabled={busy || !masterUrl}>
-              {busy ? "Registering…" : "Register & open console"}
+              {busy ? "Registering…" : "Register"}
             </button>
             {err && <InlineAlert tone="error">{err}</InlineAlert>}
           </form>

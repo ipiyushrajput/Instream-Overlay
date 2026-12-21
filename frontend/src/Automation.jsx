@@ -26,21 +26,15 @@ const TRIGGERS = [
   { value: "epg", label: "At programme starts" }, { value: "manual", label: "When fired (API)" },
 ];
 const TRIGGER_NAME = { after_break: "after each ad break", epg: "at programme starts", manual: "when fired" };
-const TRIGGER_HINT = {
-  cadence: "Repeats at a fixed interval, inside the days and hours below.",
-  after_break: "Goes on air when each ad break ends, after the channel's wait time.",
-  epg: "Goes on air when matching programmes start, from an XMLTV programme guide.",
-  manual: "Only goes on air when an outside system (or you) calls its fire URL.",
-};
 
 function fmtWhen(iso) {
-  if (!iso) return "—";
+  if (!iso) return "-";
   const d = new Date(iso);
   const today = new Date().toDateString() === d.toDateString();
   return today ? fmtTime(d) : d.toLocaleString();
 }
 function fmtDur(s) {
-  if (s == null) return "—";
+  if (s == null) return "-";
   s = Math.round(s);
   return s >= 60 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
 }
@@ -144,13 +138,12 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
       <div className="min-w-0 space-y-4">
         <Card>
           <CardHeader title="Automation rules"
-                      subtitle="Overlays that go on air by themselves on a cadence. Each upcoming occurrence is a normal overlay in the schedule."
                       actions={!form && <button className="btn-primary btn-sm" onClick={() => { setErr(null); setForm(blank()); }}>New rule</button>} />
           {err && !form && <div className="px-5 pb-3"><InlineAlert tone="error">{err}</InlineAlert></div>}
           {form && (
             <div className="space-y-4 border-t border-surface-line px-5 py-4">
               <div className="grid gap-3 sm:grid-cols-2">
-                <Field label="Name" htmlFor="ru-name" hint="Optional; a name is made from the settings.">
+                <Field label="Name (optional)" htmlFor="ru-name">
                   <input id="ru-name" className="input" value={form.name} onChange={(e) => set("name", e.target.value)}
                          placeholder="e.g. Channel logo" />
                 </Field>
@@ -161,7 +154,7 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
                 </Field>
               </div>
               <div>
-                <p className="field-label">Image · from the overlay library</p>
+                <p className="field-label">Image</p>
                 <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
                   {assets.map((a) => (
                     <button type="button" key={a.id} title={a.name} className={tile(form.asset_id === a.id)}
@@ -171,18 +164,16 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
                     </button>
                   ))}
                 </div>
-                <p className="mt-1 text-micro text-ink-muted">Manage images on the <Link className="text-brand-600 hover:underline" to="/overlays">Overlays</Link> page.</p>
               </div>
-              <TypeOptions type={form.overlay_type} value={form.options} idPrefix="ru"
+              <TypeOptions type={form.overlay_type} value={form.options} idPrefix="ru" asset={assets.find((a) => a.id === form.asset_id)}
                            onChange={(o) => set("options", o)} />
               <div className="space-y-2">
-                <p className="field-label">Goes on air</p>
+                <p className="field-label">Trigger</p>
                 <SegmentedControl options={TRIGGERS} value={form.trigger} onChange={(v) => set("trigger", v)} ariaLabel="Trigger" />
-                <p className="text-micro text-ink-muted">{TRIGGER_HINT[form.trigger]}</p>
               </div>
               {form.trigger === "epg" && <EpgPicker form={form} set={set} />}
               {(form.trigger === "after_break" || form.trigger === "epg") && (
-                <Field label={form.trigger === "epg" ? "Seconds after the programme starts" : "Extra seconds after the break (on top of the wait)"} htmlFor="ru-delay">
+                <Field label="Delay (s)" htmlFor="ru-delay">
                   <input id="ru-delay" className="input w-32" type="number" min="0" max="3600" value={form.delay_s}
                          onChange={(e) => set("delay_s", e.target.value)} />
                 </Field>
@@ -194,10 +185,10 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
                 </div>
               )}
               <div className="grid gap-3 sm:grid-cols-3">
-                <Field label="On air for (seconds)" htmlFor="ru-dur">
+                <Field label="Duration (s)" htmlFor="ru-dur">
                   <input id="ru-dur" className="input" type="number" min="1" step="1" value={form.duration_s} onChange={(e) => set("duration_s", e.target.value)} />
                 </Field>
-                <Field label={`From · ${TZ}`} htmlFor="ru-ws" hint="Leave both empty for all day.">
+                <Field label={`From · ${TZ}`} htmlFor="ru-ws">
                   <input id="ru-ws" className="input" type="time" value={form.window_start} onChange={(e) => set("window_start", e.target.value)} />
                 </Field>
                 <Field label="Until" htmlFor="ru-we">
@@ -221,7 +212,7 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
                     })}
                   </div>
                 </div>
-                <Field label="At most per hour" htmlFor="ru-max" hint="Optional cap.">
+                <Field label="Max per hour" htmlFor="ru-max">
                   <input id="ru-max" className="input w-28" type="number" min="1" max="120" value={form.max_per_hour}
                          onChange={(e) => set("max_per_hour", e.target.value)} />
                 </Field>
@@ -237,7 +228,7 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
           )}
           {!form && rules.length === 0 && (
             <><div className="card-divider" />
-              <EmptyState title="No rules yet" detail="For example: the channel logo for 10 seconds every 5 minutes." /></>
+              <EmptyState title="No rules yet" /></>
           )}
           {!form && rules.length > 0 && (
             <div className="overflow-x-auto">
@@ -255,7 +246,7 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
                         </td>
                         <td className="whitespace-nowrap text-small text-ink-muted">
                           {fmtDur(r.duration_s)} {r.trigger === "cadence" || !r.trigger ? `every ${everyLabel(r.every_s)}` : TRIGGER_NAME[r.trigger]}
-                          {(r.window_start || r.window_end) && <div className="text-micro">{r.window_start || "00:00"}–{r.window_end || "24:00"} {r.tz}</div>}
+                          {(r.window_start || r.window_end) && <div className="text-micro">{r.window_start || "00:00"}-{r.window_end || "24:00"} {r.tz}</div>}
                         </td>
                         <td className="mono whitespace-nowrap text-ink-muted">{r.enabled ? fmtWhen(r.next_start_pdt) : "paused"}</td>
                         <td className="mono text-ink-muted">{r.counts.aired} · {r.counts.delayed} · {r.counts.dropped}</td>
@@ -287,20 +278,17 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
 
       <div className="min-w-0 space-y-4">
         <Card>
-          <CardHeader title="Ad breaks" subtitle="Read from the stream's ad markers (CUE-OUT/IN, DATERANGE, SCTE-35)." />
+          <CardHeader title="Ad breaks" />
           <div className="space-y-3 px-5 pb-4">
             <label className="flex items-start gap-3">
               <input type="checkbox" className="mt-1" checked={!!channel.protect_ad_breaks}
                      onChange={(e) => saveSettings({ protect_ad_breaks: e.target.checked })} />
               <span>
                 <span className="font-semibold text-ink">Keep overlays out of ad breaks</span>
-                <span className="block text-small text-ink-muted">
-                  An overlay due during a break waits until it ends. One already on air stops at the break and plays again in full afterwards.
-                </span>
               </span>
             </label>
             <div className="flex items-end gap-2">
-              <Field label="Wait after a break (seconds)" htmlFor="ad-guard">
+              <Field label="Wait after break (s)" htmlFor="ad-guard">
                 <input id="ad-guard" className="input w-28" type="number" min="0" max="300" step="1" value={guard}
                        onChange={(e) => setGuard(e.target.value)} />
               </Field>
@@ -310,7 +298,7 @@ export default function Automation({ channel, onChannel, breaks, onLog }) {
           </div>
           <div className="card-divider" />
           {breaks.length === 0 ? (
-            <EmptyState title="No ad breaks seen yet" detail="They appear here as soon as the stream signals one." />
+            <EmptyState title="No ad breaks yet" />
           ) : (
             <div className="max-h-[360px] overflow-auto">
               <table className="table">
@@ -341,7 +329,7 @@ const OUTCOME_CHIP = { scheduled: "chip-blue", active: "chip-clean", completed: 
                        expired: "chip-pink", dropped: "chip-pink" };
 
 function OccurrenceList({ items }) {
-  if (!items.length) return <p className="py-2 text-small text-ink-muted">No occurrences yet.</p>;
+  if (!items.length) return <p className="py-2 text-small text-ink-muted">None yet</p>;
   return (
     <ul className="divide-y divide-surface-line">
       {items.slice(0, 20).map((o) => {
@@ -372,7 +360,7 @@ function EpgPicker({ form, set }) {
   const ch = state.channels?.find((c) => c.id === form.epg_channel);
   return (
     <div className="space-y-2 rounded-tile border border-surface-line bg-surface-raised p-3">
-      <Field label="XMLTV guide URL" htmlFor="ru-epg">
+      <Field label="XMLTV URL" htmlFor="ru-epg">
         <div className="flex gap-2">
           <input id="ru-epg" className="input" type="url" placeholder="https://…/guide.xml" value={form.epg_url}
                  onChange={(e) => set("epg_url", e.target.value)} />
@@ -383,7 +371,7 @@ function EpgPicker({ form, set }) {
       </Field>
       {state.err && <InlineAlert tone="error">{state.err}</InlineAlert>}
       {(state.channels || form.epg_channel) && (
-        <Field label="Channel in the guide" htmlFor="ru-epgch">
+        <Field label="Channel" htmlFor="ru-epgch">
           {state.channels ? (
             <select id="ru-epgch" className="input" value={form.epg_channel} onChange={(e) => set("epg_channel", e.target.value)}>
               <option value="">Choose…</option>
@@ -394,7 +382,7 @@ function EpgPicker({ form, set }) {
           )}
         </Field>
       )}
-      <Field label="Only programmes whose title contains" htmlFor="ru-epgm" hint="Optional, e.g. News.">
+      <Field label="Title contains (optional)" htmlFor="ru-epgm">
         <input id="ru-epgm" className="input" value={form.epg_match} onChange={(e) => set("epg_match", e.target.value)} />
       </Field>
       {ch?.next?.length > 0 && (
@@ -411,7 +399,7 @@ function FireLink({ rule, onLog }) {
   async function fire() {
     try {
       const o = await api.fireRule(rule.id);
-      setMsg({ tone: "clean", text: `On air at ${new Date(o.start_pdt).toLocaleTimeString()}.` });
+      setMsg({ tone: "clean", text: `On air at ${new Date(o.start_pdt).toLocaleTimeString()}` });
       onLog?.(`fired rule “${rule.name}”`);
     } catch (e) { setMsg({ tone: "error", text: e.message }); }
   }

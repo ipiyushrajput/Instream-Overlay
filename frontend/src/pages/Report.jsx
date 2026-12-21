@@ -31,7 +31,7 @@ export default function Report() {
         <div>
           <p className="label">TV Plus STUDIO · Delivery report</p>
           <h1 className="text-page font-semibold">{data.name}</h1>
-          <p className="text-small text-ink-muted">{fmtWhen(data.since)} – {fmtWhen(data.now)} · times in {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
+          <p className="text-small text-ink-muted">{fmtWhen(data.since)} - {fmtWhen(data.now)} · times in {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
         </div>
         <button className="btn-primary btn-sm print:hidden" onClick={() => { setPrinted(true); window.print(); }}>
           {printed ? "Print again" : "Print / save as PDF"}

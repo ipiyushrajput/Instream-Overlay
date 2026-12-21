@@ -36,14 +36,16 @@ export function serializeOptions(type, o) {
 
 /** Whether the options are complete enough to schedule. */
 export function optionsError(type, o) {
-  if (type === "lower_third" && !o.title?.trim()) return "Type the headline for the lower third.";
-  if (type === "ticker" && !o.text?.trim()) return "Type the text for the ticker.";
-  if (type === "clock" && o.mode === "countdown" && !o.target) return "Choose what the countdown counts down to.";
+  if (type === "lower_third" && !o.title?.trim()) return "Add a headline.";
+  if (type === "ticker" && !o.text?.trim()) return "Add ticker text.";
+  if (type === "clock" && o.mode === "countdown" && !o.target) return "Choose a countdown target.";
   return null;
 }
 
 /** The per-type options panel. */
-export default function TypeOptions({ type, value: raw, onChange, idPrefix = "to" }) {
+const SOUND = [{ value: "program", label: "Programme" }, { value: "clip", label: "Clip" }];
+
+export default function TypeOptions({ type, value: raw, onChange, idPrefix = "to", asset }) {
   // Fill gaps with the type's defaults, so every input is controlled from the start
   // (options from the previously chosen type can still be in hand for one render).
   const value = { ...defaultOptions(type), ...(raw || {}) };
@@ -65,7 +67,14 @@ export default function TypeOptions({ type, value: raw, onChange, idPrefix = "to
     </Field>
   );
   let body = null;
-  if (type === "logo") {
+  if ((type === "pip" || type === "double_box") && asset?.motion && asset?.has_audio) {
+    body = (
+      <div>
+        <p className="field-label">Sound</p>
+        <SegmentedControl options={SOUND} value={value.audio || "program"} onChange={(v) => set("audio", v)} ariaLabel="Sound" />
+      </div>
+    );
+  } else if (type === "logo") {
     body = <>
       {corner}
       <div className="grid grid-cols-2 gap-3">
@@ -79,7 +88,7 @@ export default function TypeOptions({ type, value: raw, onChange, idPrefix = "to
     </>;
   } else if (type === "qr") {
     body = <>
-      <Field label="Link" htmlFor={id("url")} hint="A code is made for this link. Leave empty to use the image chosen above.">
+      <Field label="Link" htmlFor={id("url")}>
         <input id={id("url")} className="input" type="url" placeholder="https://…" value={value.url || ""}
                onChange={(e) => set("url", e.target.value)} />
       </Field>
@@ -93,7 +102,7 @@ export default function TypeOptions({ type, value: raw, onChange, idPrefix = "to
         <input id={id("title")} className="input" maxLength={80} value={value.title || ""}
                placeholder="e.g. Live: City Marathon" onChange={(e) => set("title", e.target.value)} />
       </Field>
-      <Field label="Second line" htmlFor={id("sub")} hint="Optional.">
+      <Field label="Second line (optional)" htmlFor={id("sub")}>
         <input id={id("sub")} className="input" maxLength={100} value={value.subtitle || ""}
                onChange={(e) => set("subtitle", e.target.value)} />
       </Field>
@@ -101,7 +110,7 @@ export default function TypeOptions({ type, value: raw, onChange, idPrefix = "to
     </>;
   } else if (type === "ticker") {
     body = <>
-      <Field label="Ticker text" htmlFor={id("text")} hint="Repeats across the bar for as long as the overlay runs.">
+      <Field label="Ticker text" htmlFor={id("text")}>
         <textarea id={id("text")} className="input min-h-[72px]" maxLength={400} value={value.text || ""}
                   onChange={(e) => set("text", e.target.value)} />
       </Field>
@@ -119,7 +128,7 @@ export default function TypeOptions({ type, value: raw, onChange, idPrefix = "to
                  onChange={(e) => set("target", e.target.value)} />
         </Field>
       ) : (
-        <p className="text-micro text-ink-muted">Shows the stream time in your time zone ({TZ}).</p>
+        <p className="text-micro text-ink-muted">{TZ}</p>
       )}
       {corner}
       {size("Size", 0.05, 0.15)}

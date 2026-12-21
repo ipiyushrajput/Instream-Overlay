@@ -68,7 +68,7 @@ def _iso(t: datetime) -> str:
 
 def _break_label(b) -> str:
     end = _iso(b.end) if b.end else "open"
-    return f"ad break {_iso(b.start)} – {end}"
+    return f"ad break {_iso(b.start)} - {end}"
 
 
 def place(o: OverlayEvent, base: datetime, dur: timedelta, breaks, others,
@@ -94,8 +94,7 @@ def place(o: OverlayEvent, base: datetime, dur: timedelta, breaks, others,
             # Only drop once the break's end is known: while it is open, every
             # waiting occurrence sits at the provisional end and would collide.
             if o.rule_id and not (cause is not None and cause.open):
-                return t, cause, (f"the delay would overlap another overlay at "
-                                  f"{_iso(x.start_pdt)}")
+                return t, cause, f"would overlap the overlay at {_iso(x.start_pdt)}"
             t = max(x.end_pdt, earliest)
             continue
         return t, cause, None
@@ -136,7 +135,7 @@ def apply(overlays: list, breaks: list, ctx: Context,
             if o.replay_of:
                 # One replay per overlay: on a stream with frequent breaks a replay
                 # cut short again would otherwise be replayed forever.
-                o.history[-1]["reason"] += " (already a replay, not replayed again)"
+                o.history[-1]["reason"] += " (replay, not repeated)"
                 continue
             r = o.model_copy(deep=True)
             r.id = new_id()
@@ -149,7 +148,7 @@ def apply(overlays: list, breaks: list, ctx: Context,
             r.start_pdt = max(b.effective_end() + guard, ctx.earliest)
             r.end_pdt = r.start_pdt + full
             r.history = [{"at": ctx.now.isoformat(), "event": "replay",
-                          "reason": f"{_break_label(b)} cut {o.id} short", "of": o.id}]
+                          "reason": _break_label(b), "of": o.id}]
             start, _, drop = place(r, r.start_pdt, full, breaks, live, guard, ctx.earliest)
             r.start_pdt, r.end_pdt = start, start + full
             if drop:
@@ -188,7 +187,7 @@ def apply(overlays: list, breaks: list, ctx: Context,
         o.history.append({
             "at": ctx.now.isoformat(),
             "event": "delayed" if start > old else "rescheduled",
-            "reason": _break_label(cause) if cause else "ad break ended earlier than planned",
+            "reason": _break_label(cause) if cause else "ad break ended early",
             "from": _iso(old), "to": _iso(start)})
         changes.append(("updated", o))
     return changes

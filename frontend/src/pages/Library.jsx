@@ -28,19 +28,15 @@ export function TypeDiagram({ type, className }) {
 
 function Requirements({ type }) {
   if (!type) return null;
-  const rules = type.full_frame
-    ? [
-        "A 16:9 frame — 1920×1080 PNG recommended (at least 1280×720).",
-        type.pocket_transparent
-          ? "Transparent where the video shows through (the dark area in the diagram)."
-          : "May be fully opaque: the video sits on top of it.",
-      ]
-    : ["A PNG with transparency, any shape, up to 4096 px.", "Scaled to the logo size you choose when scheduling."];
+  const facts = type.full_frame
+    ? ["16:9, 1920×1080", type.pocket_transparent ? "Transparent pocket" : "Opaque OK"]
+    : ["Transparent PNG", "Up to 4096 px"];
   return (
-    <ul className="mt-2 list-disc space-y-0.5 pl-5 text-small text-ink-muted">
-      {rules.map((r) => <li key={r}>{r}</li>)}
-      <li>PNG, WebP or JPEG up to 10 MB. Every upload is re-encoded to a clean PNG.</li>
-    </ul>
+    <div className="mt-3 flex flex-wrap gap-1.5">
+      {facts.map((f) => <span key={f} className="chip-neutral">{f}</span>)}
+      <span className="chip-neutral">PNG · JPEG · WebP</span>
+      {type.key !== "qr" && <span className="chip-violet">Motion: GIF · APNG · WebM · MOV · MP4</span>}
+    </div>
   );
 }
 
@@ -61,19 +57,18 @@ function PreviewModal({ asset, type, onClose }) {
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-ink/50 p-4" onClick={onClose}>
       <div className="card w-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
         <CardHeader title={`Preview · ${asset.name}`}
-                    subtitle="Rendered by the same filter the live stream uses, on a frame of the channel you pick."
                     actions={<button className="btn-quiet" onClick={onClose} aria-label="Close"><IconClose size={16} /></button>} />
         <div className="card-divider" />
         <div className="card-pad space-y-4">
           <div className="grid gap-3 md:grid-cols-[2fr_1fr]">
-            <Field label="Frame from channel" htmlFor="pv-ch">
+            <Field label="Frame" htmlFor="pv-ch">
               <select id="pv-ch" className="input" value={channelId} onChange={(e) => setChannelId(e.target.value)}>
                 <option value="">Test pattern</option>
                 {channels.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
             </Field>
             {isLogo && (
-              <Field label={`Size · ${Math.round(size * 100)} % of frame height`} htmlFor="pv-size">
+              <Field label={`Size · ${Math.round(size * 100)} %`} htmlFor="pv-size">
                 <input id="pv-size" type="range" min="0.04" max="0.25" step="0.01" value={size}
                        onChange={(e) => setSize(Number(e.target.value))} className="w-full" />
               </Field>
@@ -100,7 +95,6 @@ function PreviewModal({ asset, type, onClose }) {
                  onLoad={() => setLoading(false)}
                  onError={() => { setLoading(false); setFailed("The preview could not be rendered."); }} />
           </div>
-          <p className="text-micro text-ink-muted">{type?.description}</p>
         </div>
       </div>
     </div>
@@ -118,9 +112,14 @@ function AssetCard({ asset, onChanged, onPreview }) {
   }
   return (
     <div className={cx("card flex flex-col overflow-hidden", asset.is_default && "ring-2 ring-brand-600")}>
-      <button type="button" className="block" onClick={onPreview} title="Preview on a frame">
-        <div className="flex aspect-video items-center justify-center p-2" style={CHECKER}>
+      <button type="button" className="block" onClick={onPreview} title="Preview">
+        <div className="relative flex aspect-video items-center justify-center p-2" style={CHECKER}>
           <img src={api.assetUrl(asset)} alt={asset.name} className="max-h-full max-w-full object-contain" loading="lazy" />
+          {asset.motion && (
+            <span className="absolute right-2 top-2 rounded-full bg-ink/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-white">
+              ▶ {Math.round(asset.duration * 10) / 10}s{asset.has_audio ? " · sound" : ""}
+            </span>
+          )}
         </div>
       </button>
       <div className="flex flex-1 flex-col gap-2 px-3.5 py-3">
@@ -193,27 +192,23 @@ export default function Library() {
   const current = types.find((t) => t.key === type);
   return (
     <div>
-      <PageHeader title="Overlay library"
-                  subtitle="The images each overlay type can use. Every type keeps its built-in Samsung TV Plus image; upload your own and choose the default." />
+      <PageHeader title="Overlay library" />
       <PageBody>
         <Tabs tabs={types.map((t) => ({ id: t.key, label: `${t.label} · ${t.count}` }))} value={type} onChange={setType} />
 
         <div className="grid gap-4 lg:grid-cols-[1fr_2fr]">
           <Card>
-            <CardHeader title={current?.label || "…"} subtitle={current?.layer === "graphic"
-              ? "Graphic layer — stacks on top of any squeeze layout" : "Squeeze layout — one at a time"} />
+            <CardHeader title={current?.label || "…"}
+                        actions={current && <span className="chip-neutral">{current.layer === "graphic" ? "Stacks" : "One at a time"}</span>} />
             <div className="card-divider" />
             <div className="card-pad">
-              <div className="flex gap-4">
-                <TypeDiagram type={type} className="w-40 shrink-0" />
-                <p className="text-small text-ink-soft">{current?.description}</p>
-              </div>
+              <TypeDiagram type={type} className="w-48" />
               <Requirements type={current} />
             </div>
           </Card>
 
           <Card>
-            <CardHeader title="Upload" subtitle={`Add images to ${current?.label || "this type"}. You can choose several at once.`} />
+            <CardHeader title="Upload" />
             <div className="card-divider" />
             <div className="card-pad space-y-3">
               <div role="button" tabIndex={0}
@@ -223,13 +218,14 @@ export default function Library() {
                    onDragOver={(e) => e.preventDefault()}
                    onDrop={(e) => { e.preventDefault(); upload(e.dataTransfer.files); }}>
                 <IconUpload size={18} />
-                <span>Click or drop images for <b>{current?.label}</b></span>
-                <input ref={fileRef} type="file" accept="image/png,image/webp,image/jpeg" multiple hidden
+                <span>Drop files or click to upload</span>
+                <input ref={fileRef} type="file" multiple hidden
+                       accept="image/png,image/webp,image/jpeg,image/gif,image/apng,video/webm,video/quicktime,video/mp4,.mov,.webm"
                        onChange={(e) => { upload(e.target.files); e.target.value = ""; }} />
               </div>
               {uploads.map((u, i) => (
                 <InlineAlert key={i} tone={u.state === "error" ? "error" : u.state === "ok" ? "clean" : "info"}>
-                  <b>{u.name}</b> — {u.state === "busy" ? "checking and uploading…" : u.state === "ok" ? "added" : u.message}
+                  <b>{u.name}</b>: {u.state === "busy" ? "uploading…" : u.state === "ok" ? "added" : u.message}
                 </InlineAlert>
               ))}
             </div>
@@ -239,7 +235,7 @@ export default function Library() {
         {assets === null ? (
           <div className="flex justify-center py-10"><Spinner label="Loading images" /></div>
         ) : assets.length === 0 ? (
-          <Card><EmptyState title="No images yet" detail="Upload one above." /></Card>
+          <Card><EmptyState title="No images yet" /></Card>
         ) : (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
             {assets.map((a) => (

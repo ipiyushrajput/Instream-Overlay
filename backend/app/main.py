@@ -24,7 +24,7 @@ from .adbreaks import AdBreak, BreakTracker
 from . import codecs as _codecs
 from .codecs import (ANIMATIONS, LOGO_CORNERS, Layer, SQUEEZE_TYPES, layer_order,
                      video_params_from_variant)
-from .library import (MAX_UPLOAD_BYTES, TYPES, LibraryError, TypeSpec, library,
+from .library import (MAX_MOTION_BYTES, MAX_UPLOAD_BYTES, TYPES, LibraryError, TypeSpec, library,
                       render_preview, validate_and_store)
 from .models import (Channel, CreateOverlayRelativeRequest, CreateOverlayRequest,
                      IngestRequest, OverlayEvent, OverlayRule, RuleRequest,
@@ -509,7 +509,9 @@ async def channel_status(channel_id: str):
 # --- overlay library --------------------------------------------------------
 
 def _asset_out(a: dict) -> dict:
-    return {**a, "url": f"{config.PUBLIC_BASE_URL}/uploads/{a['filename']}"}
+    base = f"{config.PUBLIC_BASE_URL}/uploads/"
+    return {**a, "url": base + a["filename"],
+            "poster_url": base + (a.get("poster") or a["filename"])}
 
 
 @app.get("/api/overlay-types")
@@ -537,7 +539,7 @@ async def list_assets(overlay_type: Optional[str] = None):
 @app.post("/api/assets")
 async def upload_asset(overlay_type: str = Form(...), name: str = Form(""),
                        file: UploadFile = File(...)):
-    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    data = await file.read(MAX_MOTION_BYTES + 1)
     try:
         row = await asyncio.to_thread(library.add, overlay_type, name or
                                       Path(file.filename or "").stem, data)
@@ -699,6 +701,8 @@ def _clean_options(overlay_type: str, options: Optional[dict]) -> dict:
         out["corner"] = o["corner"]
     if o.get("animation") in ANIMATIONS:
         out["animation"] = o["animation"]
+    if o.get("audio") in ("program", "clip"):
+        out["audio"] = o["audio"]
     if overlay_type == "clock":
         out["mode"] = "countdown" if o.get("mode") == "countdown" else "clock"
         if out["mode"] == "countdown":
@@ -824,20 +828,16 @@ def _validate_window(ch: Channel, overlay_type: str, start: datetime, end: datet
     if start < earliest:
         raise HTTPException(409, {
             "code": "too_early",
-            "message": (f"That start is already being published or can't be transcoded in "
-                        f"time. The earliest possible start is "
-                        f"{earliest.isoformat(timespec='seconds')}."),
+            "message": f"Too soon. Earliest start: {earliest.isoformat(timespec='seconds')}",
             "earliest_start_pdt": window["earliest_start_pdt"],
         })
     other = _clash(ch.id, overlay_type, start, end, exclude_id)
     if other is not None:
         raise HTTPException(409, {
             "code": "clash",
-            "message": (f"It overlaps the {other.overlay_type.value.replace('_', ' ')} "
-                        f"overlay {other.start_pdt.isoformat(timespec='seconds')} – "
-                        f"{other.end_pdt.isoformat(timespec='seconds')}. Only one squeeze "
-                        f"layout (L-band, bands, PIP) can be on air at a time; a logo can "
-                        f"be added on top of any of them."),
+            "message": (f"Clashes with {other.overlay_type.value.replace('_', ' ')} "
+                        f"{other.start_pdt.isoformat(timespec='seconds')} - "
+                        f"{other.end_pdt.isoformat(timespec='seconds')}"),
             "overlay_id": other.id,
         })
 
@@ -951,8 +951,7 @@ async def update_overlay(overlay_id: str, req: UpdateOverlayRequest):
     window = await _schedule_window(ch)
     if o.start_pdt < datetime.fromisoformat(window["earliest_start_pdt"]):
         raise HTTPException(409, {"code": "started",
-                                  "message": "This overlay has started (or is about to) and "
-                                             "can no longer be changed; delete it instead."})
+                                  "message": "Already started"})
     start = _aware(req.start_pdt) if req.start_pdt else o.start_pdt
     end = _aware(req.end_pdt) if req.end_pdt else o.end_pdt
     if req.start_pdt and not req.end_pdt:
@@ -1814,11 +1813,14 @@ def _make_overlay_job(channel_id: str, variant_index: int, vp, seg,
     anchor_pdt = comp_mux_anchor(members)
     layers = []
     for o in members:
+        art = library.by_filename(Path(o.image_filename).name) or {}
         layers.append(Layer(
             overlay_type=o.overlay_type.value,
             event_offset=(sp - o.start_pdt).total_seconds() if sp else 0.0,
             duration=(o.end_pdt - o.start_pdt).total_seconds(),
-            options=dict(o.options or {}), seg_epoch=sp.timestamp() if sp else None))
+            options=dict(o.options or {}), seg_epoch=sp.timestamp() if sp else None,
+            motion=bool(art.get("motion")), media_duration=art.get("duration"),
+            has_audio=bool(art.get("has_audio"))))
     mux_offset = 0.0
     if sp is not None and anchor_pdt is not None:
         mux_offset = max(0.0, (sp - anchor_pdt).total_seconds())
@@ -1882,16 +1884,15 @@ async def _publish_changes(changes: list) -> None:
         typ = o.overlay_type.value.replace("_", " ")
         if action == "dropped":
             await tracking.alert(o.channel_id, "dropped", "warning",
-                                 f"{typ} overlay dropped: {last.get('reason', '')}", overlay_id=o.id)
+                                 f"{typ} dropped: {last.get('reason', '')}", overlay_id=o.id)
         elif last.get("event") == "ended_early":
             tracking.mark(o.id, cut_short=True)
             reason = last.get("reason", "ad break")
-            again = "not replayed again" not in reason
-            reason = reason.replace(" (already a replay, not replayed again)", "")
+            again = "replay, not repeated" not in reason
+            reason = reason.replace(" (replay, not repeated)", "")
             await tracking.alert(o.channel_id, "cut_short", "info",
-                                 f"{typ} overlay cut short by an {reason}; " +
-                                 ("replaying it after the break" if again
-                                  else "it was already a replay, so it is not replayed again"),
+                                 f"{typ} cut short by {reason}" +
+                                 ("; replaying after the break" if again else ""),
                                  overlay_id=o.id)
 
 
@@ -2038,10 +2039,9 @@ async def _check_delivery(ch: Channel, output_edge: datetime) -> None:
                 and store.injected_count(o.id) == 0
                 and o.end_pdt > output_edge - timedelta(hours=1)):
             await tracking.alert(ch.id, "not_aired", "error",
-                                 f"{o.overlay_type.value.replace('_', ' ')} overlay "
-                                 f"{o.start_pdt.isoformat(timespec='seconds')} – "
-                                 f"{o.end_pdt.isoformat(timespec='seconds')} never aired "
-                                 f"(no viewer was playing, or every segment missed its transcode).",
+                                 f"{o.overlay_type.value.replace('_', ' ')} "
+                                 f"{o.start_pdt.isoformat(timespec='seconds')} - "
+                                 f"{o.end_pdt.isoformat(timespec='seconds')} never aired",
                                  overlay_id=o.id)
     for r in tracking.for_channel(ch.id):
         if r.proof or not r.aired or r.overlay_id in _proof_tried:
@@ -2104,7 +2104,7 @@ async def _prewarm_channel(ch: Channel) -> None:
                               "overlay": o.model_dump(mode="json")})
             if o.outcome == "dropped":
                 await tracking.alert(ch.id, "dropped", "warning",
-                                     f"automation occurrence dropped: {o.history[-1]['reason']}",
+                                     f"{o.overlay_type.value.replace('_', ' ')} dropped: {o.history[-1]['reason']}",
                                      overlay_id=o.id)
         await _apply_policy(ch, output_edge)
         await _check_delivery(ch, output_edge)
@@ -2240,9 +2240,7 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
             for o in members:
                 if tracking.skipped(o, seg.seq):
                     _pending_alerts.append((channel_id, "skip", "warning",
-                        f"{o.overlay_type.value.replace('_', ' ')} overlay missed segment {seg.seq}: "
-                        f"the transcode was not ready on every variant in time, so viewers got "
-                        f"the plain stream for it.", o.id))
+                        f"{o.overlay_type.value.replace('_', ' ')} missed segment {seg.seq} (transcode late)", o.id))
         return ("origin", seg.uri, None)
 
     before_max = tl.max_frozen_seq

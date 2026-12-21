@@ -78,6 +78,12 @@ assets = Table(
     Column("builtin", Boolean, nullable=False, default=False),
     Column("is_default", Boolean, nullable=False, default=False),
     Column("created_at", DateTime, server_default=func.now()),
+    # Motion art (animated image or video clip): its loop length, whether it has
+    # sound, and the still the console shows for it.
+    Column("motion", Boolean, nullable=False, default=False),
+    Column("duration", Float, nullable=True),
+    Column("has_audio", Boolean, nullable=False, default=False),
+    Column("poster", String(255), nullable=True),
 )
 
 # Automation rules (JSON payload, like channels and overlays).
@@ -345,6 +351,8 @@ def _asset_row(row: dict) -> dict:
             "filename": row["filename"], "width": row.get("width"),
             "height": row.get("height"), "sha256": row.get("sha256"),
             "builtin": bool(row.get("builtin")), "is_default": bool(row.get("is_default")),
+            "motion": bool(row.get("motion")), "duration": row.get("duration"),
+            "has_audio": bool(row.get("has_audio")), "poster": row.get("poster"),
             **({"created_at": created.replace(tzinfo=None) if created else None}
                if created else {})}
 
@@ -387,6 +395,8 @@ def load_assets() -> list[dict]:
             d = dict(r)
             d["builtin"] = bool(d["builtin"])
             d["is_default"] = bool(d["is_default"])
+            d["motion"] = bool(d.get("motion"))
+            d["has_audio"] = bool(d.get("has_audio"))
             d["created_at"] = (d["created_at"].replace(tzinfo=None).isoformat() + "+00:00"
                                if d.get("created_at") else None)
             out.append(d)

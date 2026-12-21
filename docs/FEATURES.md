@@ -10,9 +10,9 @@ stream times (`EXT-X-PROGRAM-DATE-TIME`) shown in the browser's time zone.
 | L-band | squeeze | video squeezes top-right; art fills left and bottom | — |
 | Right L | squeeze | video squeezes top-left; art fills right and bottom | — |
 | Top band / Bottom band | squeeze | video pushed down / up; art across the top / bottom | — |
-| PIP | squeeze | video shrinks into a window; art fills the frame behind it | — |
+| PIP | squeeze | video shrinks into a window; art or a video clip fills the frame behind it | sound (clip or programme) |
 | Double box | squeeze | video in a large box on the left; promo box beside it | — |
-| Logo | graphic | an image in a corner | corner, size, opacity, animation |
+| Logo | graphic | an image or animation in a corner | corner, size, opacity, animation |
 | QR code | graphic | a QR code in a corner, made for the link you give | link, corner, size, animation |
 | Lower third | graphic | a headline strap, bottom left | headline, second line, animation |
 | Ticker | graphic | text crawling right to left along a bottom bar | text, speed |
@@ -34,6 +34,22 @@ rendered from `tools/default_art/templates` with `node tools/default_art/render.
 upload more images per type and pick any of them when scheduling. You can make any image the
 default; the built-in one is always kept. Uploads are checked: full-frame types need 16:9 art,
 and band layouts need a transparent area where the video shows.
+
+## Motion art and video clips
+
+Any type except QR codes can use motion art: an animated GIF or APNG, or a video
+clip (WebM, MOV, MP4), up to 60 seconds and 80 MB. It loops for as long as the overlay
+runs and plays on seamlessly from one segment to the next.
+
+- With transparency (GIF, APNG, WebM VP9 with alpha, MOV ProRes 4444 / Animation) it is
+  stored as lossless PNG frames in a MOV. Without, as H.264 in an MP4.
+- Band layouts (L-band, right L, top and bottom band) need transparency where the video
+  shows. PIP and double box do not: an ordinary MP4 plays behind the shrunken live video.
+- **PIP with a video clip**: upload an MP4 to PIP or Double box and pick it when scheduling.
+  If the clip has sound, choose **Sound: Clip** to play the clip's audio instead of the
+  programme's for the overlay's window (with short crossfades), or keep **Programme**.
+- The library shows motion art with its length and a sound badge; thumbnails are a still
+  from the clip.
 
 ## Scheduling
 
@@ -95,8 +111,9 @@ curl -X POST https://<host>/tvpstudio/api/rules/<rule-id>/fire \
 
 Every overlay by stream time, in three lanes: squeeze layouts, graphics (stacked) and ad breaks.
 You can zoom from 15 minutes to 24 hours and page earlier or later. Drag an upcoming overlay to
-move it: a clash with another squeeze layout, a start that is too soon, or a landing in an ad
-break is flagged while dragging, and the server has the final say when you drop.
+move it, or drag either edge to change its start or end. A clash with another squeeze layout,
+a start that is too soon, or a landing in an ad break is flagged while dragging, and the
+server has the final say when you drop.
 
 ## Tracking (Tracking tab)
 

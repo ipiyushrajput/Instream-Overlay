@@ -12,10 +12,10 @@ import Report from "./pages/Report.jsx";
 
 // What the rail's health chip says about each degraded dependency.
 const DEGRADED = {
-  database: "The database cannot be reached; channels and overlays are not being saved.",
-  ffmpeg: "ffmpeg is missing, so overlays cannot be transcoded.",
-  ffprobe: "ffprobe is missing, so channels cannot be probed.",
-  disk: "Disk space is low; transcoded segments may stop being written.",
+  database: "Database unreachable.",
+  ffmpeg: "ffmpeg missing.",
+  ffprobe: "ffprobe missing.",
+  disk: "Low disk space.",
 };
 
 /** The backend's health, polled for the rail — the same chip StreamLens shows. */
@@ -43,8 +43,8 @@ function useRailHealth() {
     return () => { alive = false; clearInterval(timer); };
   }, []);
 
-  if (failed) return { ok: false, label: "Backend offline", detail: "The backend is not answering." };
-  if (!health) return { ok: true, label: "Checking", detail: "Asking the backend for its status…" };
+  if (failed) return { ok: false, label: "Backend offline", detail: "Not responding." };
+  if (!health) return { ok: true, label: "Checking", detail: "" };
   const degraded = health.degraded || [];
   if (degraded.length) {
     return {
@@ -54,7 +54,7 @@ function useRailHealth() {
     };
   }
   const env = (health.env || "local").toUpperCase();
-  return { ok: true, label: `Healthy · ${env}`, detail: `${health.channels ?? 0} channel(s) · database, ffmpeg and disk OK.` };
+  return { ok: true, label: `Healthy · ${env}`, detail: `${health.channels ?? 0} channel${health.channels === 1 ? "" : "s"}` };
 }
 
 export default function App() {

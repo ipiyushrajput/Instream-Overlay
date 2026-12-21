@@ -24,12 +24,13 @@ export const AS_RUN_FILTERS = [
   { value: "upcoming", label: "Upcoming", test: (r) => r.outcome === "scheduled" },
   { value: "all", label: "All", test: () => true },
 ];
+const NOTE = { delayed: "Delayed", rescheduled: "Moved back", ended_early: "Cut short", replay: "Replay", dropped: "Dropped" };
 const SEVERITY = { error: "chip-pink", warning: "chip-violet", info: "chip-neutral" };
 const KIND = { skip: "Missed segment", not_aired: "Never aired", dropped: "Dropped", cut_short: "Cut short",
                transcode_failed: "Transcode failed" };
 
 export function fmtDuration(s) {
-  if (s == null) return "—";
+  if (s == null) return "-";
   s = Math.round(s);
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
@@ -37,11 +38,11 @@ export function fmtDuration(s) {
   return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
 }
 export function fmtWhen(iso) {
-  if (!iso) return "—";
+  if (!iso) return "-";
   const d = new Date(iso);
   return new Date().toDateString() === d.toDateString() ? d.toLocaleTimeString() : d.toLocaleString();
 }
-const pct = (x) => (x == null ? "—" : `${(x * 100).toFixed(x >= 0.995 ? 0 : 1)}`);
+const pct = (x) => (x == null ? "-" : `${(x * 100).toFixed(x >= 0.995 ? 0 : 1)}`);
 const typeName = (t) => String(t || "").replace(/_/g, " ");
 
 export function useDashboard(channelId, hours, live = true) {
@@ -82,20 +83,19 @@ export default function Dashboard({ channel, onChannel }) {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
         <SegmentedControl options={RANGES} value={hours} onChange={setHours} ariaLabel="Period" />
-        <span className="text-small text-ink-muted">since {fmtWhen(data.since)}</span>
-        <div className="ml-auto flex gap-2">
-          <a className="btn-ghost btn-sm" href={api.asRunCsvUrl(channel.id, hours)}>Export as-run CSV</a>
-          <Link className="btn-ghost btn-sm" to={`/channel/${channel.id}/report?hours=${hours}`} target="_blank">Printable report ↗</Link>
+                <div className="ml-auto flex gap-2">
+          <a className="btn-ghost btn-sm" href={api.asRunCsvUrl(channel.id, hours)}>CSV</a>
+          <Link className="btn-ghost btn-sm" to={`/channel/${channel.id}/report?hours=${hours}`} target="_blank">Report ↗</Link>
         </div>
       </div>
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
         <MetricTile label="Overlays aired" value={t.aired} note={t.partial ? `${t.partial} partly` : null} tone="clean" />
         <MetricTile label="On air" value={fmtDuration(t.on_air_seconds)} />
-        <MetricTile label="Impressions" value={t.impressions} note="viewer × overlay" />
+        <MetricTile label="Impressions" value={t.impressions} />
         <MetricTile label="Unique viewers" value={t.unique_viewers} />
         <MetricTile label="Delivered" value={pct(t.delivery_rate)} suffix={t.delivery_rate == null ? null : "%"}
-                    note={`${t.segments_aired} of ${t.segments_aired + t.segments_skipped} segments`}
+                    note={`${t.segments_aired}/${t.segments_aired + t.segments_skipped} seg`}
                     tone={t.delivery_rate != null && t.delivery_rate < 0.95 ? "pink" : "default"} />
         <MetricTile label="Not aired" value={t.not_aired} tone={t.not_aired ? "pink" : "default"}
                     note={t.dropped ? `${t.dropped} dropped` : null} />
@@ -105,18 +105,18 @@ export default function Dashboard({ channel, onChannel }) {
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
-          <CardHeader title={`Overlays aired per ${daily ? "day" : "hour"}`} subtitle="Counted when an overlay first reaches viewers" />
+          <CardHeader title={`Overlays aired per ${daily ? "day" : "hour"}`} />
           <div className="px-5 pb-4"><BarChart points={data.series} field="aired" daily={daily} unit="overlays" /></div>
         </Card>
         <Card>
-          <CardHeader title={`Overlay segments delivered per ${daily ? "day" : "hour"}`} subtitle="Overlaid segment files fetched by players" />
+          <CardHeader title={`Overlay segments delivered per ${daily ? "day" : "hour"}`} />
           <div className="px-5 pb-4"><BarChart points={data.series} field="requests" daily={daily} unit="segments" /></div>
         </Card>
       </div>
 
       <div className="space-y-4">
         <Card className="min-w-0">
-          <CardHeader title="As-run log" subtitle="What actually went out, against what was scheduled"
+          <CardHeader title="As-run log"
                       actions={<SegmentedControl options={AS_RUN_FILTERS.map((f) => ({ value: f.value, label: `${f.label} · ${data.as_run.filter(f.test).length}` }))}
                                                  value={filter} onChange={setFilter} ariaLabel="Show" />} />
           <AsRunTable rows={data.as_run.filter(AS_RUN_FILTERS.find((f) => f.value === filter).test)} onProof={setProof} />
@@ -125,7 +125,7 @@ export default function Dashboard({ channel, onChannel }) {
           <Card className="min-w-0 self-start">
             <CardHeader title="By overlay type" />
             {Object.keys(data.by_type).length === 0 ? (
-              <><div className="card-divider" /><EmptyState title="Nothing aired in this period" /></>
+              <><div className="card-divider" /><EmptyState title="Nothing aired" /></>
             ) : (
               <table className="table">
                 <thead><tr><th>Type</th><th className="text-right">Aired</th><th className="text-right">On air</th><th className="text-right">Impressions</th></tr></thead>
@@ -143,7 +143,7 @@ export default function Dashboard({ channel, onChannel }) {
             )}
           </Card>
           <Card className="min-w-0">
-            <CardHeader title="Alerts" subtitle={`${data.alerts.length}${data.alerts.length >= 200 ? "+" : ""} in this period`} />
+            <CardHeader title={`Alerts · ${data.alerts.length}${data.alerts.length >= 200 ? "+" : ""}`} />
             <AlertList alerts={data.alerts} />
             <div className="card-divider" />
             <WebhookSetting channel={channel} onChannel={onChannel} />
@@ -158,7 +158,7 @@ export default function Dashboard({ channel, onChannel }) {
             <button type="button" className="btn-ghost btn-sm absolute right-4 top-4" onClick={() => setProof(null)}>Close</button>
             <img className="w-full rounded-[6px]" src={api.proofUrl(proof.overlay_id)} alt="Frame from the aired segment" />
             <figcaption className="mt-2 text-small text-ink-muted">
-              <span className="capitalize">{typeName(proof.overlay_type)}</span> · aired {fmtWhen(proof.aired_from)} · frame from the transcoded segment viewers received
+              <span className="capitalize">{typeName(proof.overlay_type)}</span> · {fmtWhen(proof.aired_from)}
             </figcaption>
           </figure>
         </div>
@@ -189,16 +189,18 @@ export function AsRunTable({ rows, onProof, print = false }) {
                   </div>
                   {r.note && (() => {
                     const text = humanize(`${r.note.event.replace("_", " ")}: ${r.note.reason}`);
-                    return <div className={cx("max-w-[24rem] text-micro text-ink-muted", !print && "line-clamp-2")} title={text}>{text}</div>;
+                    return print
+                      ? <div className="max-w-[24rem] text-micro text-ink-muted">{text}</div>
+                      : <span className="chip-neutral mt-1 cursor-help" title={text}>{NOTE[r.note.event] || r.note.event}</span>;
                   })()}
                 </td>
-                <td className="mono whitespace-nowrap text-small text-ink-muted">{r.scheduled_start ? fmtWhen(r.scheduled_start) : "—"}</td>
+                <td className="mono whitespace-nowrap text-small text-ink-muted">{r.scheduled_start ? fmtWhen(r.scheduled_start) : "-"}</td>
                 <td className="mono whitespace-nowrap text-small">
-                  {r.aired_from ? `${fmtWhen(r.aired_from)} → ${new Date(r.aired_to).toLocaleTimeString()}` : "—"}
+                  {r.aired_from ? `${fmtWhen(r.aired_from)} → ${new Date(r.aired_to).toLocaleTimeString()}` : "-"}
                   {r.segments_skipped > 0 && <div className="text-micro text-pink-600">{r.segments_skipped} segment{r.segments_skipped > 1 ? "s" : ""} missed</div>}
                 </td>
-                <td className="mono text-right">{r.on_air_seconds ? fmtDuration(r.on_air_seconds) : "—"}</td>
-                <td className="mono text-right">{r.viewers || "—"}</td>
+                <td className="mono text-right">{r.on_air_seconds ? fmtDuration(r.on_air_seconds) : "-"}</td>
+                <td className="mono text-right">{r.viewers || "-"}</td>
                 <td>
                   {r.proof ? (
                     print
@@ -206,7 +208,7 @@ export function AsRunTable({ rows, onProof, print = false }) {
                       : <button type="button" className="block" onClick={() => onProof?.(r)} aria-label="Show proof frame">
                           <img className="h-9 w-16 rounded-[3px] object-cover ring-1 ring-surface-line hover:ring-brand-600" src={api.proofUrl(r.overlay_id)} alt="" loading="lazy" />
                         </button>
-                  ) : <span className="text-ink-faint">—</span>}
+                  ) : <span className="text-ink-faint">-</span>}
                 </td>
               </tr>
             );
@@ -218,7 +220,7 @@ export function AsRunTable({ rows, onProof, print = false }) {
 }
 
 export function AlertList({ alerts }) {
-  if (!alerts.length) return <><div className="card-divider" /><EmptyState title="No alerts" detail="Missed segments, overlays that never aired and failed transcodes show up here." /></>;
+  if (!alerts.length) return <><div className="card-divider" /><EmptyState title="No alerts" /></>;
   return (
     <ul className="max-h-[360px] divide-y divide-surface-line overflow-auto">
       {alerts.map((a, i) => (
@@ -240,12 +242,12 @@ function WebhookSetting({ channel, onChannel }) {
   async function save() {
     try {
       onChannel(await api.updateChannel(channel.id, { alert_webhook_url: url }));
-      setMsg({ tone: "clean", text: url ? "Alerts will be posted to this URL." : "Webhook removed." });
+      setMsg({ tone: "clean", text: url ? "Saved" : "Removed" });
     } catch (e) { setMsg({ tone: "error", text: e.message }); }
   }
   return (
     <div className="space-y-2 px-5 py-4">
-      <Field label="Alert webhook" htmlFor="wh-url" hint="Each alert is POSTed here as JSON (e.g. a Slack or Teams incoming webhook relay).">
+      <Field label="Alert webhook" htmlFor="wh-url">
         <div className="flex gap-2">
           <input id="wh-url" className="input" type="url" placeholder="https://…" value={url} onChange={(e) => setUrl(e.target.value)} />
           <button className="btn-ghost btn-sm" disabled={url === (channel.alert_webhook_url || "")} onClick={save}>Save</button>
@@ -305,7 +307,7 @@ export function BarChart({ points, field, daily, unit, height = 150, print = fal
                 <path className={hover?.i === i ? "fill-brand-500" : "fill-brand-600"}
                       d={`M${x},${y(0)} V${y(v) + r} Q${x},${y(v)} ${x + r},${y(v)} H${x + barW - r} Q${x + barW},${y(v)} ${x + barW},${y(v) + r} V${y(0)} Z`} />
               )}
-              {i % every === 0 && (
+              {i % every === 0 && left + i * slot + slot / 2 < w - 28 && (
                 <text x={left + i * slot + slot / 2} y={height - 5} textAnchor="middle" className="fill-ink-muted text-[10px]">{label(p)}</text>
               )}
             </g>

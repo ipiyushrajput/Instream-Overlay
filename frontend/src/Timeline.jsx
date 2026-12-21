@@ -11,7 +11,7 @@ function parse(d) {
   const t = d instanceof Date ? d.getTime() : Date.parse(d);
   return Number.isNaN(t) ? null : t;
 }
-function fmtClock(ms) { return ms == null ? "—" : new Date(ms).toLocaleTimeString(); }
+function fmtClock(ms) { return ms == null ? "-" : new Date(ms).toLocaleTimeString(); }
 function fmtDur(s) {
   s = Math.max(0, Math.round(s));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
@@ -55,7 +55,7 @@ export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, 
   if (phNow == null && liveNow == null) {
     return (
       <Card>
-        <CardHeader title="Live timeline" subtitle="Waiting for the output player to start…" />
+        <CardHeader title="Live timeline" subtitle="Waiting for the player…" />
       </Card>
     );
   }
@@ -100,13 +100,12 @@ export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, 
     <Card>
       <CardHeader
         title="Live timeline"
-        subtitle="Viewer playhead, live edge and each overlay window"
         actions={
           <div className="flex items-center gap-2 text-small text-ink-muted">
             {behindLive != null && (
               <span>behind live <b className="font-mono font-semibold tabular-nums text-ink">{fmtDur(behindLive)}</b></span>
             )}
-            {estimated && <span className="text-violet-500">· estimated playhead</span>}
+            {estimated && <span className="text-violet-500">· estimated</span>}
             {inAd && <span className="chip-pink">in ad break</span>}
           </div>
         }
@@ -127,7 +126,7 @@ export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, 
             const active = phNow >= o.s && phNow < o.e;
             return (
               <div key={o.id} className={`tl-ev ${active ? "tl-ev-on" : ""}`}
-                   title={`${o.overlay_type.replace("_", " ")} · ${fmtClock(o.s)} – ${fmtClock(o.e)}`}
+                   title={`${o.overlay_type.replace("_", " ")} · ${fmtClock(o.s)} - ${fmtClock(o.e)}`}
                    style={{ left: `${pos(o.s)}%`, width: `${Math.max(2, pos(o.e) - pos(o.s))}%`,
                             top: laneTop(lanes.get(o.id) || 0), height: laneH }}>
                 {laneH >= 12 && <span>{o.overlay_type.replace("_", " ")}</span>}
@@ -156,7 +155,7 @@ export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, 
         </div>
 
         {upcoming.length === 0 &&
-          <p className="mt-2 text-small text-ink-muted">No overlays scheduled — add one to see it slide in here.</p>}
+          <p className="mt-2 text-small text-ink-muted">No overlays scheduled</p>}
       </div>
     </Card>
   );

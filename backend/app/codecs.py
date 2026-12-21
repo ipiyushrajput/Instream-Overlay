@@ -443,6 +443,21 @@ class Layer:
     duration: float
     options: dict = field(default_factory=dict)
     seg_epoch: Optional[float] = None    # segment start (PDT) as a Unix time; clocks
+    # Motion art (animated image or video clip) loops; media_duration is one loop.
+    motion: bool = False
+    media_duration: Optional[float] = None
+    has_audio: bool = False
+
+    def media_start(self) -> float:
+        """Where in the loop this segment's art input starts. Positions follow the
+        overlay's own clock, so the clip plays on seamlessly from segment to segment."""
+        if not self.motion or not self.media_duration or self.event_offset <= 0:
+            return 0.0
+        return self.event_offset % self.media_duration
+
+    def clip_audio(self) -> bool:
+        return (self.motion and self.has_audio and self.overlay_type in ART_BEHIND
+                and (self.options or {}).get("audio") == "clip")
 
 
 def layer_order(overlay_type: str) -> int:
@@ -451,7 +466,8 @@ def layer_order(overlay_type: str) -> int:
 
 
 def build_composite_filter(vp: VideoParams, layers: list, seg_duration: float,
-                           t_in: float = 0.6, t_out: float = 0.6) -> str:
+                           t_in: float = 0.6, t_out: float = 0.6,
+                           art_inputs: Optional[list] = None) -> str:
     """Chain every layer covering a segment into one graph: input ``[0:v]`` is the
     origin video, input ``i+1`` is layer ``i``'s art; the result is ``[outv]``.
 
@@ -467,7 +483,14 @@ def build_composite_filter(vp: VideoParams, layers: list, seg_duration: float,
     for pos, (idx, ly) in enumerate(ordered):
         last = pos == len(ordered) - 1
         out = "[outv]" if last else f"[c{pos}]"
-        art_in = f"[{idx + 1}:v]"
+        art_in = art_inputs[idx] if art_inputs else f"[{idx + 1}:v]"
+        if ly.motion:
+            # Motion art: 0-based, at the output frame rate, and (for the segment the
+            # overlay starts in) held back until the overlay's start.
+            delay = max(0.0, -ly.event_offset)
+            shift = f"+{delay:.4f}/TB" if delay else ""
+            parts.append(f"{art_in}setpts=PTS-STARTPTS{shift},fps={vp.fps or 30:g}[mv{pos}]")
+            art_in = f"[mv{pos}]"
         p = f"l{pos}" if len(ordered) > 1 else ""
         if ly.overlay_type in SQUEEZE_TYPES:
             parts.append(build_squeeze_filter(
@@ -495,3 +518,28 @@ def _graphic(vp: VideoParams, ly: "Layer", base: str, art_in: str, out: str,
         return build_clock_layer(*args, ly.options, ly.seg_epoch, p=p)
     # logo and qr are both corner images
     return build_logo_layer(*args, {**(ly.options or {}), "_type": ly.overlay_type}, p=p)
+
+
+def build_audio_filter(layers: list, has_program_audio: bool, fade: float = 0.3,
+                       audio_inputs: Optional[list] = None) -> Optional[str]:
+    """Audio graph ending in ``[outa]``. Normally the programme's sound, reset to 0.
+    When a PIP / double-box clip plays its own sound, it replaces the programme's for
+    the overlay's window, with short crossfades at either end."""
+    clip = next(((i, ly) for i, ly in enumerate(layers) if ly.clip_audio()), None)
+    if not has_program_audio and clip is None:
+        return None
+    prog = "[0:a]asetpts=PTS-STARTPTS,aresample=async=1" if has_program_audio else None
+    if clip is None:
+        return f"{prog}[outa]"
+    i, ly = clip
+    g = f"(t+{ly.event_offset:.4f})"
+    gain = f"clip({g}/{fade},0,1)*clip(({ly.duration:.4f}-{g})/{fade},0,1)"
+    delay_ms = int(round(max(0.0, -ly.event_offset) * 1000))
+    a_in = audio_inputs[i] if audio_inputs else f"[{i + 1}:a]"
+    c = (f"{a_in}asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo"
+         + (f",adelay={delay_ms}:all=1" if delay_ms else "")
+         + f",volume='{gain}':eval=frame")
+    if prog is None:
+        return f"{c}[outa]"
+    return (f"{prog},aformat=channel_layouts=stereo,volume='1-{gain}':eval=frame[pa];"
+            f"{c}[ca];[pa][ca]amix=inputs=2:duration=first:normalize=0[outa]")

@@ -85,12 +85,12 @@ export function MetricTile({
   suffix?: ReactNode
 }) {
   /* A measurement that has not been taken reads as absent, not as a value of its own. */
-  const absent = value === '—' || value === null || value === undefined
+  const absent = value === '-' || value === null || value === undefined
   return (
     <div className="card card-pad">
       <p className="label">{label}</p>
       <p className={cx('metric mt-1.5', absent ? 'text-ink-faint' : METRIC_TONE[tone])}>
-        {absent ? <span className="font-sans text-section font-normal">—</span> : value}
+        {absent ? <span className="font-sans text-section font-normal">-</span> : value}
         {!absent && suffix && (
           <span className="ml-1 text-micro font-normal text-ink-faint">{suffix}</span>
         )}
@@ -389,7 +389,7 @@ export function CopyButton({
           Copied
         </>
       ) : state === 'failed' ? (
-        'Copy blocked — select and copy'
+        'Copy blocked, select and copy'
       ) : (
         label
       )}

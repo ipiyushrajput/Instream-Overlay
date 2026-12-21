@@ -149,7 +149,7 @@ The schema is owned by Alembic (`backend/alembic/`), run by `python -m app.migra
 - A new migration: `cd backend && .venv/bin/alembic revision -m "what changed"`, edit it, commit.
 - Current migrations: `0001_initial`, `0002_overlay_assets` (overlay library),
   `0003_rules_ad_breaks` (automation rules, detected ad breaks), `0004_tracking_alerts`
-  (delivery tracking, alerts). An upgrade applies the missing ones automatically.
+  (delivery tracking, alerts), `0005_motion_assets` (animated art and video clips). An upgrade applies the missing ones automatically.
 
 ## 5. Upgrading and rolling back
 

@@ -107,7 +107,9 @@ export const api = {
     fd.append("file", file);
     return parse(await fetch(`${API_BASE}/api/assets`, { method: "POST", body: fd }));
   },
-  assetUrl: (asset) => `${API_BASE}/uploads/${encodeURIComponent(asset.filename)}`,
+  // Motion art shows as its poster still.
+  assetUrl: (asset) => `${API_BASE}/uploads/${encodeURIComponent(asset.poster || asset.filename)}`,
+  artThumbUrl: (filename) => `${API_BASE}/uploads/${encodeURIComponent(String(filename).replace(/\.(mov|mp4)$/, ".poster.png"))}`,
   previewUrl: (assetId, { channelId, corner, size, opacity, bust } = {}) => {
     const q = new URLSearchParams();
     if (channelId) q.set("channel_id", channelId);

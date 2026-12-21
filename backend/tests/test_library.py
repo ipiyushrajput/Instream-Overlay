@@ -52,7 +52,7 @@ def test_a_good_band_is_accepted_and_reencoded(lib, tmp_path):
 
 def test_a_band_that_covers_the_video_is_refused(lib, tmp_path):
     opaque = image(tmp_path, "opaque", 1920, 1080, "geq=r=17:g=34:b=51:a=255")
-    with pytest.raises(LibraryError, match="transparent area"):
+    with pytest.raises(LibraryError, match="transparent video area"):
         lib.add("top_band", "Wall", opaque)
 
 
@@ -74,7 +74,7 @@ def test_any_logo_shape_is_fine(lib, tmp_path):
 
 
 def test_non_images_and_duplicates_are_refused(lib, tmp_path):
-    with pytest.raises(LibraryError, match="not an image|unsupported image format"):
+    with pytest.raises(LibraryError, match="not an image|unsupported"):
         lib.add("logo", "Text", b"<svg>not really</svg>")
     data = band_art(tmp_path, "dup")
     lib.add("lband", "One", data)

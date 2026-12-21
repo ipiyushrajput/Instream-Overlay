@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import config
-from .codecs import VideoParams, build_composite_filter
+from .codecs import VideoParams, build_audio_filter, build_composite_filter
 from .models import VariantInfo
 
 log = logging.getLogger("overlay.transcode")
@@ -101,6 +101,46 @@ def _video_encoder(vp: VideoParams, use_hw: bool = True) -> list[str]:
     return args
 
 
+def _layer_inputs(images: list, layers: list, seg_duration: float) -> tuple:
+    """ffmpeg inputs for each layer's art, and the pads its video (and sound) arrive on.
+
+    A still image is looped. Motion art loops too, entered where this segment falls in
+    the loop. When the segment runs past the end of the loop, the clip is opened twice
+    (the rest of this loop, then from the start, looping) and joined with concat:
+    ffmpeg's own -stream_loop does not wrap correctly after an -ss seek."""
+    inputs: list = []
+    art: list = []
+    aud: list = []
+    pre: list = []
+    k = 1
+    for i, (image, ly) in enumerate(zip(images, layers)):
+        if not getattr(ly, "motion", False):
+            inputs += ["-loop", "1", "-i", image]
+            art.append(f"[{k}:v]")
+            aud.append(None)
+            k += 1
+            continue
+        pos = ly.media_start()
+        dur = ly.media_duration or 0.0
+        sound = ly.clip_audio()
+        if dur and pos > 0 and pos + seg_duration > dur - 0.02:
+            inputs += ["-ss", f"{pos:.4f}", "-i", image, "-stream_loop", "-1", "-i", image]
+            if sound:
+                pre.append(f"[{k}:v][{k}:a][{k + 1}:v][{k + 1}:a]concat=n=2:v=1:a=1[cv{i}][ca{i}]")
+                aud.append(f"[ca{i}]")
+            else:
+                pre.append(f"[{k}:v][{k + 1}:v]concat=n=2:v=1:a=0[cv{i}]")
+                aud.append(None)
+            art.append(f"[cv{i}]")
+            k += 2
+        else:
+            inputs += ["-stream_loop", "-1"] + (["-ss", f"{pos:.4f}"] if pos > 0 else []) + ["-i", image]
+            art.append(f"[{k}:v]")
+            aud.append(f"[{k}:a]" if sound else None)
+            k += 1
+    return inputs, art, aud, pre
+
+
 def build_command(origin_url: str, images: list, vp: VideoParams, layers: list,
                   seg_duration: float, mux_offset: float,
                   out_path: Path, use_hw: bool = True) -> list[str]:
@@ -108,17 +148,20 @@ def build_command(origin_url: str, images: list, vp: VideoParams, layers: list,
     that covers it (``images[i]`` is ``layers[i]``'s art). Each layer's own
     event_offset drives its easing/fade (may be negative); ``mux_offset`` (>=0)
     keeps consecutive segments of the same composition continuous in output PTS."""
+    inputs, art, aud, pre = _layer_inputs(images, layers, seg_duration)
     graphs = build_composite_filter(vp, layers, seg_duration,
-                                    t_in=config.SQUEEZE_IN, t_out=config.SQUEEZE_OUT)
+                                    t_in=config.SQUEEZE_IN, t_out=config.SQUEEZE_OUT,
+                                    art_inputs=art)
+    if pre:
+        graphs = ";".join(pre) + ";" + graphs
     maps = ["-map", "[outv]"]
-    if vp.has_audio:
-        # Audio reset to 0-based to stay aligned with the 0-based video graph;
-        # both get the same -output_ts_offset below for cross-segment continuity.
-        graphs += ";[0:a]asetpts=PTS-STARTPTS,aresample=async=1[outa]"
+    # Audio reset to 0-based to stay aligned with the 0-based video graph; both get
+    # the same -output_ts_offset below for cross-segment continuity. A PIP clip may
+    # bring its own sound (build_audio_filter).
+    audio = build_audio_filter(layers, vp.has_audio, audio_inputs=aud)
+    if audio:
+        graphs += ";" + audio
         maps += ["-map", "[outa]"]
-    inputs = []
-    for image in images:
-        inputs += ["-loop", "1", "-i", image]   # still image, looped over the segment
     cmd = [
         config.FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
         "-rw_timeout", "15000000",
@@ -131,7 +174,7 @@ def build_command(origin_url: str, images: list, vp: VideoParams, layers: list,
     ]
     if vp.fps:
         cmd += ["-r", f"{vp.fps:g}"]
-    if vp.has_audio:
+    if audio:
         cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", "48000"]
     # Shift output timestamps so segments inside one event are continuous.
     cmd += ["-output_ts_offset", f"{mux_offset:.4f}",

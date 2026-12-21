@@ -16,16 +16,14 @@ export default function ChannelList() {
   return (
     <div>
       <PageHeader title="Channels"
-                  subtitle="Every mirrored channel, its origin and whether it is on air."
                   actions={<button className="btn-ghost btn-sm" onClick={refresh}>Refresh</button>} />
       <PageBody>
         <Card>
-          <CardHeader title="Your channels"
-                      subtitle={loaded ? `${channels.length} channel${channels.length === 1 ? "" : "s"}` : "Loading…"} />
+          <CardHeader title={loaded ? `${channels.length} channel${channels.length === 1 ? "" : "s"}` : "Loading…"} />
           {loaded && channels.length === 0 ? (
             <>
               <div className="card-divider" />
-              <EmptyState title="No channels yet" detail="Use “Register channel” to mirror an HLS origin." />
+              <EmptyState title="No channels yet" />
             </>
           ) : (
             <div className="overflow-x-auto">

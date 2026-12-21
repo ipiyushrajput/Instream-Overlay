@@ -3,6 +3,7 @@ import { api } from "./api.js";
 import { CardHeader, Field, InlineAlert } from "./components/ui";
 import { IconClose } from "./components/ui/icons";
 import { TZ, fmtTime, toLocalInput } from "./OverlayControls.jsx";
+import { humanize } from "./lib/format.js";
 
 /** Move or retime an overlay that has not started yet. */
 export default function EditOverlay({ overlay, onClose, onSaved }) {
@@ -40,9 +41,9 @@ export default function EditOverlay({ overlay, onClose, onSaved }) {
           </Field>
           {err && (
             <InlineAlert tone="error">
-              {err.message}
+              {humanize(err.message)}
               {err.earliest && <> <button className="font-semibold underline"
-                onClick={() => { const d = new Date(err.earliest); d.setSeconds(d.getSeconds() + 1); setStart(toLocalInput(d)); setErr(null); }}>Use the earliest</button></>}
+                onClick={() => { const d = new Date(err.earliest); d.setSeconds(d.getSeconds() + 1); setStart(toLocalInput(d)); setErr(null); }}>Use earliest</button></>}
             </InlineAlert>
           )}
           <div className="flex justify-end gap-2">
