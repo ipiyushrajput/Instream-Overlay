@@ -15,6 +15,7 @@ import {
   IconChannels,
   IconCollapse,
   IconExpand,
+  IconLayers,
   IconRegister,
   IconTrend,
 } from '../ui/icons'
@@ -28,6 +29,7 @@ import {
 const NAV: { to: string; end: boolean; label: string; Icon: (p: { size?: number }) => JSX.Element }[] = [
   { to: '/', end: true, label: 'Register channel', Icon: IconRegister },
   { to: '/channels', end: false, label: 'Channels', Icon: IconChannels },
+  { to: '/overlays', end: false, label: 'Overlays', Icon: IconLayers },
   { to: '/insights', end: false, label: 'Insights', Icon: IconTrend },
   { to: '/api-docs', end: false, label: 'API explorer', Icon: IconApi },
 ]

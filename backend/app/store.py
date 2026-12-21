@@ -36,6 +36,8 @@ class Store:
         # variant to freeze that seq. All other variants and the audio/subtitle
         # renditions follow it, so every variant agrees on discontinuity placement.
         self._seq_overlay: dict[str, dict[int, "str | None"]] = {}
+        # composition id -> overlay ids composited into it (see main.comp_id).
+        self._comps: dict[str, tuple] = {}
         self._sessions: list[dict] = []       # viewer sessions (master hits)
         self._deliveries: dict[str, dict] = {}  # overlay_id -> delivery record
 
@@ -136,15 +138,51 @@ class Store:
         db.delete_overlay(overlay_id)
         return existed
 
+    def all_overlays(self) -> list[OverlayEvent]:
+        return list(self._overlays.values())
+
     def overlays_for_channel(self, channel_id: str) -> list[OverlayEvent]:
         return [o for o in self._overlays.values() if o.channel_id == channel_id]
 
     def mark_injected(self, overlay_id: str, seq: int) -> None:
+        """Note that a segment of this overlay went on air, and save the running
+        count — so the delivery survives a restart even if nobody opened the
+        overlay list while it played (that used to be the only place it was saved)."""
         with self._lock:
-            self._injected.setdefault(overlay_id, set()).add(seq)
+            seqs = self._injected.setdefault(overlay_id, set())
+            if seq in seqs:
+                return
+            seqs.add(seq)
+            o = self._overlays.get(overlay_id)
+            prior = self._deliveries.get(overlay_id) or {}
+            if o is None or len(seqs) <= int(prior.get("segments") or 0):
+                return
+            rec = {"overlay_id": overlay_id, "channel_id": o.channel_id,
+                   "overlay_type": o.overlay_type.value, "segments": len(seqs),
+                   "status": prior.get("status") or "active"}
+            self._deliveries[overlay_id] = rec
+        db.upsert_delivery(rec)
+
+    def register_comp(self, comp_id: str, overlay_ids: list) -> None:
+        if comp_id not in self._comps:
+            with self._lock:
+                self._comps[comp_id] = tuple(overlay_ids)
+                if len(self._comps) > 20000:  # bounded: oldest entries go first
+                    for k in list(self._comps)[:5000]:
+                        self._comps.pop(k, None)
+
+    def comp_members(self, comp_id: str) -> tuple:
+        """The overlays in a composition; a lone overlay's comp id is its own id."""
+        return self._comps.get(comp_id, (comp_id,))
 
     def injected_count(self, overlay_id: str) -> int:
-        return len(self._injected.get(overlay_id, ()))
+        """Segments delivered for an overlay. The live set is in memory; after a
+        restart the saved delivery record still knows how many went out, so a
+        delivered overlay never reads as "expired" just because the process
+        restarted."""
+        live = len(self._injected.get(overlay_id, ()))
+        saved = (self._deliveries.get(overlay_id) or {}).get("segments") or 0
+        return max(live, int(saved))
 
     def record_seq_decision(self, channel_id: str, seq: int,
                             overlay_id: "str | None") -> "str | None":

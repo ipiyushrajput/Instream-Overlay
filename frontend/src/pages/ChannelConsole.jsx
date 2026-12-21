@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
-import { api, wsUrl } from "../api.js";
+import { API_BASE, api, wsUrl } from "../api.js";
 import Player from "../Player.jsx";
 import OverlayControls from "../OverlayControls.jsx";
 import ApiExplorer from "../ApiExplorer.jsx";
 import Timeline from "../Timeline.jsx";
 import { PageBody, PageHeader } from "../components/layout/PageHeader";
 import { Card, CardHeader, CopyButton, EmptyState, LiveChip, MetricTile, Spinner } from "../components/ui";
-import { IconClose } from "../components/ui/icons";
+import { IconClose, IconEdit } from "../components/ui/icons";
+import EditOverlay from "../EditOverlay.jsx";
 
 // scheduled → blue (orienting), active → clean (on air), finished → neutral,
 // expired without delivering a segment → pink (it never reached viewers).
@@ -21,6 +22,7 @@ export default function ChannelConsole() {
   const [overlays, setOverlays] = useState([]);
   const [playheadPdt, setPlayheadPdt] = useState(null);
   const [log, setLog] = useState([]);
+  const [editing, setEditing] = useState(null);
   const wsRef = useRef(null);
 
   const outputUrl = api.masterUrl(id);
@@ -54,7 +56,7 @@ export default function ChannelConsole() {
         if (m.type === "segment_status" && m.status !== "processing")
           pushLog(`seg v${m.variant_index} #${m.seq} → ${m.status}`);
         else if (m.type === "overlay_created") { pushLog("overlay scheduled"); refreshOverlays(); }
-        else if (m.type === "overlay_deleted") refreshOverlays();
+        else if (m.type === "overlay_deleted" || m.type === "overlay_updated") refreshOverlays();
       } catch { /* */ }
     };
     return () => ws.close();
@@ -152,10 +154,22 @@ export default function ChannelConsole() {
                       {overlays.map((o) => (
                         <tr key={o.id}>
                           <td><span className={STATUS_CHIP[o.status] || "chip-neutral"}>{o.status}</span></td>
-                          <td className="font-semibold capitalize">{o.overlay_type.replace("_", " ")}</td>
+                          <td>
+                            <div className="flex items-center gap-2">
+                              <img className="h-7 w-12 rounded-[3px] bg-ink object-contain"
+                                   src={`${API_BASE}/uploads/${encodeURIComponent(o.image_filename)}`} alt="" />
+                              <span className="font-semibold capitalize">{o.overlay_type.replace("_", " ")}</span>
+                            </div>
+                          </td>
                           <td className="mono whitespace-nowrap text-ink-muted">{fmt(o.start_pdt)} → {fmt(o.end_pdt)}</td>
                           <td className="mono text-ink-muted">{o.injected_count > 0 ? `${o.injected_count} seg` : "—"}</td>
-                          <td className="text-right">
+                          <td className="whitespace-nowrap text-right">
+                            {o.status === "scheduled" && (
+                              <button className="btn-quiet" aria-label="Move or retime overlay" title="Move or retime"
+                                      onClick={() => setEditing(o)}>
+                                <IconEdit size={14} />
+                              </button>
+                            )}
                             <button className="btn-quiet text-pink-600 hover:bg-pink-50" aria-label="Delete overlay"
                                     onClick={async () => { await api.deleteOverlay(o.id); refreshOverlays(); }}>
                               <IconClose size={14} />
@@ -171,7 +185,7 @@ export default function ChannelConsole() {
             <ApiExplorer mode="channel" channelId={id} />
           </div>
           <div className="min-w-0 space-y-4">
-            <OverlayControls channelId={id} minLead={status?.min_lead_seconds || 24}
+            <OverlayControls channelId={id} playheadPdt={playheadPdt}
                              onChange={refreshOverlays} onLog={pushLog} />
             <Card>
               <CardHeader title="Activity" subtitle="Transcode and overlay events from the WebSocket" />
@@ -182,6 +196,10 @@ export default function ChannelConsole() {
           </div>
         </div>
       </PageBody>
+      {editing && (
+        <EditOverlay overlay={editing} onClose={() => setEditing(null)}
+                     onSaved={(o) => { setEditing(null); pushLog(`moved ${o.overlay_type} to ${fmt(o.start_pdt)}`); refreshOverlays(); }} />
+      )}
     </div>
   );
 }

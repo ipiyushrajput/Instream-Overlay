@@ -13,6 +13,7 @@ class OverlayType(str, Enum):
     TOP_BAND = "top_band"
     BOTTOM_BAND = "bottom_band"
     PIP = "pip"
+    LOGO = "logo"
 
 
 class VariantInfo(BaseModel):
@@ -63,6 +64,15 @@ class OverlayEvent(BaseModel):
     scale_frac: float = 1.0
     enabled: bool = True
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # Type-specific options, e.g. a logo's {"corner", "size", "opacity"}.
+    options: dict = Field(default_factory=dict)
+    # Bumped whenever the window or art changes, so segments rendered for the old
+    # version are never reused (they are keyed by it).
+    rev: int = 0
+    # The library image this overlay uses (None for overlays made before the library).
+    asset_id: Optional[str] = None
+    # Set when an automation rule created this occurrence.
+    rule_id: Optional[str] = None
 
     def covers(self, pdt: datetime) -> bool:
         return self.enabled and self.start_pdt <= pdt < self.end_pdt
@@ -81,24 +91,44 @@ class UpdateChannelRequest(BaseModel):
 
 
 class CreateOverlayRequest(BaseModel):
+    """An overlay at an exact stream time. Either ``asset_id`` (a library image)
+    or ``image_filename`` (an uploaded file) names the art; with neither, the
+    type's default library image is used."""
     channel_id: str
-    image_filename: str
+    image_filename: Optional[str] = None
+    asset_id: Optional[str] = None
     overlay_type: OverlayType = OverlayType.LBAND
     start_pdt: datetime
     end_pdt: datetime
     x_frac: float = 0.0
     y_frac: float = 0.0
     scale_frac: float = 1.0
+    options: dict = Field(default_factory=dict)
+
+
+class UpdateOverlayRequest(BaseModel):
+    """Move, retime or re-art an overlay that has not started yet."""
+    start_pdt: Optional[datetime] = None
+    end_pdt: Optional[datetime] = None
+    asset_id: Optional[str] = None
+    image_filename: Optional[str] = None
+    options: Optional[dict] = None
+    enabled: Optional[bool] = None
 
 
 class CreateOverlayRelativeRequest(BaseModel):
     """Convenience: start an overlay N seconds from 'now' for a given duration,
     resolved server-side against the live edge's program-date-time."""
     channel_id: str
-    image_filename: str
+    image_filename: Optional[str] = None
+    asset_id: Optional[str] = None
     overlay_type: OverlayType = OverlayType.LBAND
     start_in_seconds: float = 12.0
     duration_seconds: float = 18.0
     x_frac: float = 0.0
     y_frac: float = 0.0
     scale_frac: float = 1.0
+    options: dict = Field(default_factory=dict)
+    # Below the earliest possible start: move it there (True, the historical
+    # behaviour of this endpoint) or refuse with the earliest time (False).
+    clamp: bool = True

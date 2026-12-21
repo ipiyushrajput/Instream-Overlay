@@ -1,56 +1,102 @@
-import React, { useEffect, useRef, useState } from "react";
-import { api, API_BASE } from "./api.js";
-import { Card, CardHeader, Field, InlineAlert, cx } from "./components/ui";
-import { IconUpload } from "./components/ui/icons";
+import React, { useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+import { api } from "./api.js";
+import { Card, CardHeader, Field, InlineAlert, SegmentedControl, cx } from "./components/ui";
+import { LOGO_CORNERS } from "./lib/overlayTypes.js";
+import { TypeDiagram } from "./pages/Library.jsx";
 
-const TYPES = [
-  ["lband", "L-band", { left: 0, top: 0, width: "24%", height: "100%" }],
-  ["top_band", "Top band", { top: 0, left: 0, right: 0, height: "26%" }],
-  ["bottom_band", "Bottom band", { bottom: 0, left: 0, right: 0, height: "26%" }],
-  ["pip", "PIP", { inset: 0 }],
+// Times are entered and shown in the browser's own time zone; the server works in
+// stream time (PROGRAM-DATE-TIME), which is an absolute instant, so the two meet in UTC.
+export const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const pad = (n) => String(n).padStart(2, "0");
+export const toLocalInput = (d) =>
+  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+export const fmtTime = (d) => (d ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—");
+
+const MODES = [
+  { value: "after", label: "After N seconds" },
+  { value: "exact", label: "At exact time" },
+  { value: "pick", label: "Pick from stream" },
 ];
 
-// Overlay art is served by the backend at /uploads/<file>. Built from API_BASE rather than
-// the absolute URL the server returns, so it works behind nginx (/tvpstudio/uploads/…), through
-// the Vite proxy, and against a backend called directly — whatever host PUBLIC_BASE_URL names.
-const artUrl = (filename) => `${API_BASE}/uploads/${encodeURIComponent(filename)}`;
-
-export default function OverlayControls({ channelId, minLead, onChange, onLog }) {
-  const [defaults, setDefaults] = useState([]);
-  const [image, setImage] = useState(null);      // {image_filename, url}
+export default function OverlayControls({ channelId, playheadPdt, onChange, onLog }) {
+  const [types, setTypes] = useState([]);
   const [type, setType] = useState("lband");
-  const [startIn, setStartIn] = useState(minLead || 24);
+  const [assets, setAssets] = useState([]);
+  const [assetId, setAssetId] = useState(null);
+  const [corner, setCorner] = useState("top_right");
+  const [size, setSize] = useState(0.08);
+  const [opacity, setOpacity] = useState(1);
+  const [mode, setMode] = useState("after");
+  const [afterS, setAfterS] = useState(20);
+  const [exact, setExact] = useState("");
+  const [picked, setPicked] = useState(null);      // {seq, pdt}
+  const [pickOffset, setPickOffset] = useState(0);
   const [duration, setDuration] = useState(10);
+  const [win, setWin] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-  const fileRef = useRef(null);
+  const [err, setErr] = useState(null);             // {message, earliest?}
+  const [ok, setOk] = useState("");
 
-  useEffect(() => { api.defaults().then(setDefaults).catch(() => {}); }, []);
-  useEffect(() => { setStartIn((v) => (v < (minLead || 0) ? minLead : v)); }, [minLead]);
+  useEffect(() => { api.overlayTypes().then(setTypes).catch(() => {}); }, []);
+  useEffect(() => {
+    let alive = true;
+    api.listAssets(type).then((list) => {
+      if (!alive) return;
+      setAssets(list);
+      setAssetId((list.find((a) => a.is_default) || list[0] || {}).id || null);
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [type]);
+  useEffect(() => {
+    if (!channelId) return undefined;
+    let alive = true;
+    const tick = () => api.scheduleWindow(channelId).then((w) => alive && setWin(w)).catch(() => {});
+    tick();
+    const t = setInterval(tick, 4000);
+    return () => { alive = false; clearInterval(t); };
+  }, [channelId]);
 
-  function pickDefault(d) {
-    setImage({ image_filename: d.image_filename, url: d.url });
-    setType(d.overlay_type);
+  const earliest = win ? new Date(win.earliest_start_pdt) : null;
+  // "Now" for the operator is the frame on screen; before the player has a clock,
+  // the newest frame any viewer can be shown (the output edge).
+  const anchor = playheadPdt || (win ? new Date(win.output_edge_pdt) : null);
+
+  const start = useMemo(() => {
+    if (mode === "after") return anchor ? new Date(anchor.getTime() + Number(afterS) * 1000) : null;
+    if (mode === "exact") return exact ? new Date(exact) : null;
+    if (picked) return new Date(new Date(picked.pdt).getTime() + Number(pickOffset) * 1000);
+    return null;
+  }, [mode, anchor, afterS, exact, picked, pickOffset]);
+  const end = start ? new Date(start.getTime() + Number(duration) * 1000) : null;
+  const tooEarly = start && earliest && start < earliest;
+
+  function useEarliest(iso) {
+    const d = new Date(iso || win?.earliest_start_pdt);
+    d.setMilliseconds(0);
+    d.setSeconds(d.getSeconds() + 1);
+    setMode("exact");
+    setExact(toLocalInput(d));
+    setErr(null);
   }
-  async function handleFile(file) {
-    if (!file) return;
-    setErr("");
-    try { setBusy(true); setImage(await api.uploadImage(file)); }
-    catch (e) { setErr(String(e)); } finally { setBusy(false); }
-  }
+
   async function schedule() {
-    if (!image) { setErr("Pick a default, upload, or import an image first."); return; }
-    setErr("");
+    setErr(null); setOk("");
+    if (!start || Number.isNaN(start.getTime())) { setErr({ message: "Choose when the overlay should start." }); return; }
+    if (!(Number(duration) > 0)) { setErr({ message: "The duration must be more than 0 seconds." }); return; }
+    const options = type === "logo" ? { corner, size, opacity } : {};
     try {
       setBusy(true);
-      await api.createRelative({
-        channel_id: channelId, image_filename: image.image_filename,
-        overlay_type: type, start_in_seconds: Number(startIn),
-        duration_seconds: Number(duration),
+      const o = await api.createAbsolute({
+        channel_id: channelId, overlay_type: type, asset_id: assetId,
+        start_pdt: start.toISOString(), end_pdt: end.toISOString(), options,
       });
-      onLog?.(`scheduled ${type} overlay`);
+      onLog?.(`scheduled ${type} at ${fmtTime(new Date(o.start_pdt))}`);
+      setOk(`Scheduled for ${fmtTime(new Date(o.start_pdt))} – ${fmtTime(new Date(o.end_pdt))}.`);
       onChange?.();
-    } catch (e) { setErr(String(e)); } finally { setBusy(false); }
+    } catch (e) {
+      setErr({ message: e.message, earliest: e.detail?.earliest_start_pdt });
+    } finally { setBusy(false); }
   }
 
   const tile = (active) => cx(
@@ -58,88 +104,125 @@ export default function OverlayControls({ channelId, minLead, onChange, onLog })
     active ? "border-brand-600 bg-brand-50 text-brand-600"
            : "border-surface-line bg-white text-ink-soft hover:border-surface-lineStrong hover:bg-surface-sunken",
   );
+  const upcoming = win?.upcoming_segments || [];
 
   return (
     <Card>
-      <CardHeader title="Add overlay" subtitle="Squeeze-back art, burned into the output" />
+      <CardHeader title="Add overlay" subtitle="Burned into the output; only the covered segments are transcoded" />
       <div className="card-divider" />
       <div className="card-pad space-y-4">
         <div>
-          <p className="field-label">Type &amp; placement</p>
-          <div className="grid grid-cols-4 gap-2">
-            {TYPES.map(([v, label, box]) => (
-              <button type="button" key={v} className={tile(type === v)} onClick={() => setType(v)}
-                      aria-pressed={type === v}>
-                {/* A 16:9 frame with the art's area filled, so the choice reads at a glance. */}
-                <span className="relative block aspect-video w-full rounded-[4px] border border-surface-lineStrong bg-surface-sunken">
-                  <i className="absolute rounded-[2px] bg-current opacity-60" style={box} />
-                </span>
-                {label}
+          <p className="field-label">Type</p>
+          <div className="grid grid-cols-5 gap-2">
+            {types.map((t) => (
+              <button type="button" key={t.key} className={tile(type === t.key)} onClick={() => setType(t.key)}
+                      aria-pressed={type === t.key} title={t.description}>
+                <TypeDiagram type={t.key} className="w-full" />
+                {t.label}
               </button>
             ))}
           </div>
         </div>
 
-        {defaults.length > 0 && (
-          <div>
-            <p className="field-label">Default bands (no upload needed)</p>
-            <div className="grid grid-cols-4 gap-2">
-              {defaults.map((d) => (
-                <button type="button" key={d.image_filename} title={d.label}
-                        className={tile(image?.image_filename === d.image_filename)}
-                        onClick={() => pickDefault(d)}>
-                  <img className="aspect-video w-full rounded-[4px] bg-ink object-contain"
-                       src={artUrl(d.image_filename)} alt={d.label} />
-                  <span className="truncate">{d.label}</span>
-                </button>
-              ))}
+        <div>
+          <p className="field-label">Image · from the overlay library</p>
+          <div className="grid grid-cols-4 gap-2">
+            {assets.map((a) => (
+              <button type="button" key={a.id} title={a.name} className={tile(assetId === a.id)}
+                      onClick={() => setAssetId(a.id)} aria-pressed={assetId === a.id}>
+                <img className="aspect-video w-full rounded-[4px] bg-ink object-contain" src={api.assetUrl(a)} alt={a.name} loading="lazy" />
+                <span className="w-full truncate">{a.name}</span>
+              </button>
+            ))}
+          </div>
+          <p className="mt-1 text-micro text-ink-muted">Add or change images on the <Link className="text-brand-600 hover:underline" to="/overlays">Overlays</Link> page.</p>
+        </div>
+
+        {type === "logo" && (
+          <div className="space-y-2 rounded-tile border border-surface-line bg-surface-raised p-3">
+            <p className="field-label">Logo position</p>
+            <SegmentedControl options={LOGO_CORNERS} value={corner} onChange={setCorner} ariaLabel="Logo corner" />
+            <div className="grid grid-cols-2 gap-3">
+              <Field label={`Size · ${Math.round(size * 100)} %`} htmlFor="lg-size">
+                <input id="lg-size" type="range" min="0.04" max="0.25" step="0.01" value={size} onChange={(e) => setSize(Number(e.target.value))} className="w-full" />
+              </Field>
+              <Field label={`Opacity · ${Math.round(opacity * 100)} %`} htmlFor="lg-op">
+                <input id="lg-op" type="range" min="0.2" max="1" step="0.05" value={opacity} onChange={(e) => setOpacity(Number(e.target.value))} className="w-full" />
+              </Field>
             </div>
           </div>
         )}
 
-        <div>
-          <p className="field-label">…or upload your own</p>
-          <div role="button" tabIndex={0}
-               className="flex cursor-pointer items-center justify-center gap-2 rounded-tile border border-dashed border-surface-lineStrong bg-surface-raised px-4 py-5 text-small text-ink-muted transition-colors duration-150 hover:border-brand-600 hover:text-brand-600"
-               onClick={() => fileRef.current?.click()}
-               onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") fileRef.current?.click(); }}
-               onDragOver={(e) => e.preventDefault()}
-               onDrop={(e) => { e.preventDefault(); handleFile(e.dataTransfer.files?.[0]); }}>
-            <IconUpload size={16} />
-            {image ? "Replace overlay image…" : "Click or drop a PNG (with transparency)"}
-            <input ref={fileRef} type="file" accept="image/*" hidden
-                   onChange={(e) => handleFile(e.target.files?.[0])} />
-          </div>
-          {image && (
-            <div className="mt-2 flex items-center gap-3">
-              <img className="h-10 w-16 rounded-[4px] border border-surface-line bg-ink object-contain"
-                   src={artUrl(image.image_filename)} alt="overlay" />
-              <code className="mono truncate text-ink-muted">{image.image_filename}</code>
+        <div className="space-y-2">
+          <p className="field-label">When</p>
+          <SegmentedControl options={MODES} value={mode} onChange={(m) => { setMode(m); setErr(null); }} ariaLabel="Timing" />
+          {mode === "after" && (
+            <Field label="Seconds after the frame on screen" htmlFor="ov-after"
+                   hint={playheadPdt ? "Counted from the output player's current frame." : "The player has not started; counted from the newest frame viewers can be shown."}>
+              <input id="ov-after" className="input" type="number" min="0" step="1" value={afterS} onChange={(e) => setAfterS(e.target.value)} />
+            </Field>
+          )}
+          {mode === "exact" && (
+            <Field label={`Start · ${TZ}`} htmlFor="ov-exact" hint="Stream time, to the second, in your browser's time zone.">
+              <input id="ov-exact" className="input" type="datetime-local" step="1" value={exact}
+                     onChange={(e) => setExact(e.target.value)} />
+            </Field>
+          )}
+          {mode === "pick" && (
+            <div className="space-y-2">
+              <p className="text-micro text-ink-muted">Upcoming segments viewers have not seen yet. Pick one, then the offset into it.</p>
+              <div className="flex gap-2 overflow-x-auto pb-1">
+                {upcoming.length === 0 && <span className="text-small text-ink-muted">Waiting for the stream…</span>}
+                {upcoming.map((s) => (
+                  <button type="button" key={s.seq} disabled={!s.selectable}
+                          onClick={() => { setPicked(s); setPickOffset(0); }}
+                          title={s.selectable ? "" : "Too soon to transcode"}
+                          className={cx(tile(picked?.seq === s.seq), "w-28 shrink-0 disabled:cursor-not-allowed disabled:opacity-40")}>
+                    <img className="aspect-video w-full rounded-[4px] bg-ink object-cover" src={api.segmentThumbUrl(channelId, s.seq)} alt="" loading="lazy" />
+                    <span className="font-mono">{fmtTime(new Date(s.pdt))}</span>
+                  </button>
+                ))}
+              </div>
+              {picked && (
+                <Field label={`Offset into segment #${picked.seq} · ${Number(pickOffset).toFixed(1)} s`} htmlFor="ov-off">
+                  <input id="ov-off" type="range" min="0" max={picked.duration || 6} step="0.1" value={pickOffset}
+                         onChange={(e) => setPickOffset(e.target.value)} className="w-full" />
+                </Field>
+              )}
             </div>
+          )}
+          <Field label="Duration (s)" htmlFor="ov-dur">
+            <input id="ov-dur" className="input" type="number" min="1" step="1" value={duration} onChange={(e) => setDuration(e.target.value)} />
+          </Field>
+          <div className="rounded-tile border border-surface-line bg-surface-raised px-3 py-2 text-small">
+            <span className="text-ink-muted">On air </span>
+            <b className="font-mono tabular-nums text-ink">{fmtTime(start)} → {fmtTime(end)}</b>
+            {earliest && <span className="ml-2 text-micro text-ink-faint">earliest possible {fmtTime(earliest)}</span>}
+          </div>
+          {tooEarly && (
+            <InlineAlert tone="warn">
+              That is sooner than the stream can be transcoded. <button className="font-semibold underline" onClick={() => useEarliest()}>Use the earliest ({fmtTime(earliest)})</button>
+            </InlineAlert>
+          )}
+          {win && (win.stream_clock_lag_s < -2 || win.stream_clock_lag_s > 120) && (
+            <InlineAlert tone="warn">
+              This stream's clock is {Math.abs(Math.round(win.stream_clock_lag_s))} s {win.stream_clock_lag_s < 0 ? "ahead of" : "behind"} real time, so exact times land off by about that much.
+            </InlineAlert>
           )}
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="Start in (s)" htmlFor="ov-start">
-            <input id="ov-start" className="input" type="number" min="0" value={startIn}
-                   onChange={(e) => setStartIn(e.target.value)} />
-          </Field>
-          <Field label="Duration (s)" htmlFor="ov-dur">
-            <input id="ov-dur" className="input" type="number" min="1" value={duration}
-                   onChange={(e) => setDuration(e.target.value)} />
-          </Field>
-        </div>
-        {Number(startIn) < (minLead || 0) && (
-          <InlineAlert tone="warn">
-            Minimum lead is <b>{minLead}s</b> (transcode headroom for the squeeze). It will be clamped up.
+        <button className="btn-primary w-full" disabled={busy || !channelId || !assetId} onClick={schedule}>
+          {busy ? "Scheduling…" : "Schedule overlay"}
+        </button>
+        {err && (
+          <InlineAlert tone="error">
+            {err.message}
+            {err.earliest && <> <button className="font-semibold underline" onClick={() => useEarliest(err.earliest)}>Use the earliest</button></>}
           </InlineAlert>
         )}
-
-        <button className="btn-primary w-full" disabled={busy || !channelId} onClick={schedule}>
-          {busy ? "Working…" : "Schedule overlay"}
-        </button>
-        {err && <InlineAlert tone="error">{err}</InlineAlert>}
+        {ok && <InlineAlert tone="clean">{ok}</InlineAlert>}
       </div>
     </Card>
   );
 }
+

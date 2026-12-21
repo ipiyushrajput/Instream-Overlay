@@ -7,6 +7,7 @@ import ChannelList from "./pages/ChannelList.jsx";
 import ApiPage from "./pages/ApiPage.jsx";
 import Insights from "./pages/Insights.jsx";
 import ChannelConsole from "./pages/ChannelConsole.jsx";
+import Library from "./pages/Library.jsx";
 
 // What the rail's health chip says about each degraded dependency.
 const DEGRADED = {
@@ -70,6 +71,7 @@ export default function App() {
           <Route path="/" element={<Register />} />
           <Route path="/channels" element={<ChannelList />} />
           <Route path="/insights" element={<Insights />} />
+          <Route path="/overlays" element={<Library />} />
           <Route path="/api-docs" element={<ApiPage />} />
           {/* The page used to live at /api, which nginx now owns for the REST API. */}
           <Route path="/api" element={<Navigate to="/api-docs" replace />} />

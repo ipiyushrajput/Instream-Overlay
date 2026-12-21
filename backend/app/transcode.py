@@ -1,4 +1,4 @@
-"""ffmpeg squeeze-back overlay transcode for a single segment.
+"""ffmpeg overlay transcode for a single segment (squeeze-back and/or graphics).
 
 Only the segments inside an overlay window pass through here; everything else is
 served straight from the origin. The main video is squeezed into the overlay
@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import config
-from .codecs import VideoParams, build_squeeze_filter
+from .codecs import VideoParams, build_composite_filter
 from .models import VariantInfo
 
 log = logging.getLogger("overlay.transcode")
@@ -101,28 +101,29 @@ def _video_encoder(vp: VideoParams, use_hw: bool = True) -> list[str]:
     return args
 
 
-def build_command(origin_url: str, overlay_image: str, vp: VideoParams,
-                  overlay_type: str, event_offset: float, duration: float,
+def build_command(origin_url: str, images: list, vp: VideoParams, layers: list,
                   seg_duration: float, mux_offset: float,
                   out_path: Path, use_hw: bool = True) -> list[str]:
-    # Single filter_complex containing the squeeze video graph plus (optionally)
-    # a matching audio-shift graph, so [outv]/[outa] are both defined.
-    # event_offset drives the easing/art fade (may be negative); mux_offset (>=0)
-    # keeps the segments of one event continuous in output PTS.
-    graphs = build_squeeze_filter(vp, overlay_type, event_offset, duration,
-                                  seg_duration,
-                                  t_in=config.SQUEEZE_IN, t_out=config.SQUEEZE_OUT)
+    """One ffmpeg run for one segment of one variant, compositing every layer
+    that covers it (``images[i]`` is ``layers[i]``'s art). Each layer's own
+    event_offset drives its easing/fade (may be negative); ``mux_offset`` (>=0)
+    keeps consecutive segments of the same composition continuous in output PTS."""
+    graphs = build_composite_filter(vp, layers, seg_duration,
+                                    t_in=config.SQUEEZE_IN, t_out=config.SQUEEZE_OUT)
     maps = ["-map", "[outv]"]
     if vp.has_audio:
         # Audio reset to 0-based to stay aligned with the 0-based video graph;
         # both get the same -output_ts_offset below for cross-segment continuity.
         graphs += ";[0:a]asetpts=PTS-STARTPTS,aresample=async=1[outa]"
         maps += ["-map", "[outa]"]
+    inputs = []
+    for image in images:
+        inputs += ["-loop", "1", "-i", image]   # still image, looped over the segment
     cmd = [
         config.FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
         "-rw_timeout", "15000000",
         "-i", origin_url,
-        "-loop", "1", "-i", overlay_image,   # still image, looped over the segment
+        *inputs,
         "-filter_complex", graphs,
         *maps,
         "-force_key_frames", "expr:eq(n,0)",  # IDR at segment start
@@ -151,15 +152,13 @@ async def _run_ffmpeg(cmd: list[str], tmp: Path, out_path: Path) -> tuple[bool, 
     return True, ""
 
 
-async def transcode_segment(origin_url: str, overlay_image: str, vp: VideoParams,
-                            overlay_type: str, event_offset: float, duration: float,
-                            seg_duration: float, mux_offset: float,
+async def transcode_segment(origin_url: str, images: list, vp: VideoParams,
+                            layers: list, seg_duration: float, mux_offset: float,
                             out_path: Path) -> tuple[bool, str]:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".tmp.ts")
     use_hw = config.HWACCEL in ("nvenc", "qsv")
-    cmd = build_command(origin_url, overlay_image, vp, overlay_type,
-                        event_offset, duration, seg_duration, mux_offset, tmp,
+    cmd = build_command(origin_url, images, vp, layers, seg_duration, mux_offset, tmp,
                         use_hw=use_hw)
     ok, err = await _run_ffmpeg(cmd, tmp, out_path)
     if not ok and use_hw:
@@ -167,9 +166,8 @@ async def transcode_segment(origin_url: str, overlay_image: str, vp: VideoParams
         # retry this segment in software so overlays still appear.
         log.warning("HW encode (%s) failed for %s, retrying in software: %s",
                     config.HWACCEL, origin_url, err[-400:])
-        cmd = build_command(origin_url, overlay_image, vp, overlay_type,
-                            event_offset, duration, seg_duration, mux_offset, tmp,
-                            use_hw=False)
+        cmd = build_command(origin_url, images, vp, layers, seg_duration, mux_offset,
+                            tmp, use_hw=False)
         ok, err = await _run_ffmpeg(cmd, tmp, out_path)
     if not ok:
         log.warning("ffmpeg FAILED origin=%s\n  cmd: %s\n  stderr: %s",

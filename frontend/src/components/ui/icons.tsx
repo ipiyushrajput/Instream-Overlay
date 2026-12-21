@@ -190,6 +190,27 @@ export const IconRegister = (p: IconProps) => (
   </Svg>
 )
 
+export const IconLayers = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="m12 3 9 5-9 5-9-5 9-5Z" />
+    <path d="m3 13 9 5 9-5" />
+  </Svg>
+)
+
+export const IconClock = (p: IconProps) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 7v5l3 2" />
+  </Svg>
+)
+
+export const IconEdit = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4 20h4L19 9l-4-4L4 16v4Z" />
+    <path d="m14 6 4 4" />
+  </Svg>
+)
+
 export const IconApi = (p: IconProps) => (
   <Svg {...p}>
     <path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16" />

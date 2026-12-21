@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import shutil
@@ -12,16 +13,19 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
-from fastapi import (FastAPI, File, HTTPException, Request, UploadFile, WebSocket,
+from fastapi import (FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket,
                      WebSocketDisconnect)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi import Response
 from fastapi.responses import FileResponse, PlainTextResponse
 
-from . import config, db, defaults, manifest, retention
-from .codecs import video_params_from_variant
+from . import config, db, manifest, retention
+from .codecs import Layer, SQUEEZE_TYPES, layer_order, video_params_from_variant
+from .library import (MAX_UPLOAD_BYTES, TYPES, LibraryError, TypeSpec, library,
+                      render_preview, validate_and_store)
 from .models import (Channel, CreateOverlayRelativeRequest, CreateOverlayRequest,
-                     IngestRequest, OverlayEvent, UpdateChannelRequest, VariantInfo)
+                     IngestRequest, OverlayEvent, UpdateChannelRequest,
+                     UpdateOverlayRequest, VariantInfo)
 from .store import new_id, store
 from .timeline import VariantTimeline
 from .transcode import variant_video_params
@@ -216,16 +220,11 @@ def _effective_buffer(ch: Channel) -> int:
     return base + config.HEVC_EXTRA_BUFFER if _is_hevc(ch) else base
 
 
-def _min_lead_seconds(target_duration: int, ch: Optional[Channel] = None) -> int:
-    """Minimum lead before an overlay window starts. Must cover the buffer
-    hold-back (where transcoding happens) plus margin. The squeeze + codec-match
-    (HEVC) encode is heavier, so the effective buffer is larger for HEVC."""
-    td = target_duration or 6
-    buf = _effective_buffer(ch) if ch is not None else config.BUFFER_SEGMENTS
-    return int((buf + 1) * td)
-
-
 log = logging.getLogger("overlay.api")
+
+# Images uploaded outside the library (older clients): checked only for being an
+# image, then re-encoded to PNG.
+_ADHOC_SPEC = TypeSpec("custom", "Image", "graphic", "", False, False, "", "")
 
 
 @asynccontextmanager
@@ -241,7 +240,7 @@ async def lifespan(app: FastAPI):
              config.VERIFY_TLS, config.DATA_DIR)
     db.init()
     store.load_from_db()
-    defaults.ensure_default_overlays()
+    library.load()
     app.state.http = httpx.AsyncClient(timeout=config.ORIGIN_TIMEOUT,
                                        follow_redirects=True,
                                        verify=config.VERIFY_TLS)
@@ -401,16 +400,23 @@ async def channel_status(channel_id: str):
     pl = await _channel_media(channel_id, ch.variants[0].origin_uri)
     edge = _live_edge_pdt(pl)
     overlays = store.overlays_for_channel(channel_id)
+    window = await _schedule_window(ch)
+    lead = (datetime.fromisoformat(window["earliest_start_pdt"])
+            - datetime.fromisoformat(window["output_edge_pdt"])).total_seconds()
     return {
         "channel_id": channel_id,
         "name": ch.name,
         "status": ch.status,
         "codec": "hevc" if _is_hevc(ch) else "h264",
         "live_edge_pdt": edge.isoformat() if edge else None,
+        "output_edge_pdt": window["output_edge_pdt"],
+        "earliest_start_pdt": window["earliest_start_pdt"],
+        "stream_clock_lag_s": window["stream_clock_lag_s"],
         "origin_has_pdt": edge is not None,
         "buffer_segments": _effective_buffer(ch),
         "target_duration": pl.target_duration,
-        "min_lead_seconds": _min_lead_seconds(pl.target_duration, ch),
+        # Seconds after what viewers see now that an overlay can start.
+        "min_lead_seconds": int(lead + 0.999),
         "segment_count": len(pl.segments),
         "overlay_count": len(overlays),
         "active_overlays": sum(1 for o in overlays
@@ -421,18 +427,132 @@ async def channel_status(channel_id: str):
 
 # --- overlays --------------------------------------------------------------
 
+# --- overlay library --------------------------------------------------------
+
+def _asset_out(a: dict) -> dict:
+    return {**a, "url": f"{config.PUBLIC_BASE_URL}/uploads/{a['filename']}"}
+
+
+@app.get("/api/overlay-types")
+async def overlay_types():
+    """The overlay types an operator can schedule, with each type's rules and its
+    current default library image."""
+    out = []
+    for spec in TYPES.values():
+        d = library.default_for(spec.key)
+        out.append({"key": spec.key, "label": spec.label, "layer": spec.layer,
+                    "description": spec.description, "full_frame": spec.full_frame,
+                    "pocket_transparent": spec.pocket_transparent,
+                    "default_asset_id": d["id"] if d else None,
+                    "count": len(library.list(spec.key))})
+    return out
+
+
+@app.get("/api/assets")
+async def list_assets(overlay_type: Optional[str] = None):
+    if overlay_type is not None and overlay_type not in TYPES:
+        raise HTTPException(404, f"unknown overlay type '{overlay_type}'")
+    return [_asset_out(a) for a in library.list(overlay_type)]
+
+
+@app.post("/api/assets")
+async def upload_asset(overlay_type: str = Form(...), name: str = Form(""),
+                       file: UploadFile = File(...)):
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    try:
+        row = await asyncio.to_thread(library.add, overlay_type, name or
+                                      Path(file.filename or "").stem, data)
+    except LibraryError as exc:
+        raise HTTPException(422, str(exc))
+    await _broadcast({"type": "asset_added", "asset": _asset_out(row)})
+    return _asset_out(row)
+
+
+@app.patch("/api/assets/{asset_id}")
+async def update_asset(asset_id: str, payload: dict):
+    try:
+        row = library.update(asset_id, name=payload.get("name"),
+                             is_default=payload.get("is_default"))
+    except KeyError:
+        raise HTTPException(404, "asset not found")
+    return _asset_out(row)
+
+
+@app.delete("/api/assets/{asset_id}")
+async def delete_asset(asset_id: str):
+    a = library.get(asset_id)
+    if a is None:
+        raise HTTPException(404, "asset not found")
+    now = datetime.now(timezone.utc)
+    using = [o for o in store.all_overlays()
+             if o.image_filename == a["filename"] and o.end_pdt > now]
+    if using:
+        raise HTTPException(409, f"{len(using)} scheduled overlay(s) still use this image; "
+                                 "delete or change them first")
+    try:
+        library.delete(asset_id)
+    except LibraryError as exc:
+        raise HTTPException(409, str(exc))
+    return {"ok": True}
+
+
+@app.get("/api/assets/{asset_id}/preview.jpg")
+async def preview_asset(asset_id: str, channel_id: Optional[str] = None,
+                        corner: Optional[str] = None, size: Optional[float] = None,
+                        opacity: Optional[float] = None):
+    """The image composited onto a real frame of ``channel_id`` (or a test pattern),
+    through the exact filter graph the live transcode uses."""
+    a = library.get(asset_id)
+    if a is None:
+        raise HTTPException(404, "asset not found")
+    options = {k: v for k, v in (("corner", corner), ("size", size), ("opacity", opacity))
+               if v is not None}
+    source, width, height = None, 1920, 1080
+    if channel_id:
+        ch = store.get_channel(channel_id)
+        if ch and ch.variants:
+            v = max(ch.variants, key=lambda v: (v.width or 0))
+            width, height = v.width or 1920, v.height or 1080
+            try:
+                pl = await _channel_media(ch.id, v.origin_uri)
+                if pl.segments:
+                    source = pl.segments[-1].uri
+            except Exception as exc:  # noqa: BLE001 — fall back to the test pattern
+                log.info("preview: origin unavailable for %s: %s", channel_id, exc)
+    try:
+        jpg = await render_preview(a, source, width, height, options)
+    except LibraryError as exc:
+        raise HTTPException(422, str(exc))
+    return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/defaults")
 async def list_default_overlays():
-    """Built-in overlay band presets (item 7) — no upload needed."""
-    return defaults.list_defaults()
+    """Each type's current default image (kept for older clients; the console
+    reads /api/overlay-types and /api/assets)."""
+    out = []
+    for spec in TYPES.values():
+        d = library.default_for(spec.key)
+        if d:
+            out.append({"overlay_type": spec.key, "label": spec.label,
+                        "image_filename": d["filename"], "asset_id": d["id"],
+                        "url": f"{config.PUBLIC_BASE_URL}/uploads/{d['filename']}"})
+    return out
 
 
 @app.post("/api/overlays/upload")
 async def upload_overlay(file: UploadFile = File(...)):
+    """A one-off image outside the library (older clients). It is still decoded and
+    re-encoded to PNG, so only pixels reach the transcoder."""
     config.ensure_dirs()
-    name = f"{new_id()}_{Path(file.filename or 'overlay.png').name}"
-    dest = config.UPLOAD_DIR / name
-    dest.write_bytes(await file.read())
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "the file is larger than 10 MB")
+    name = f"{new_id()}.png"
+    try:
+        await asyncio.to_thread(validate_and_store, _ADHOC_SPEC, data, config.UPLOAD_DIR / name)
+    except LibraryError as exc:
+        raise HTTPException(422, str(exc))
     return {"image_filename": name, "url": f"{config.PUBLIC_BASE_URL}/uploads/{name}"}
 
 
@@ -448,9 +568,12 @@ async def overlay_from_url(payload: dict):
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"failed to fetch image: {exc}")
     config.ensure_dirs()
-    ext = Path(url.split("?")[0]).suffix or ".png"
-    name = f"{new_id()}{ext}"
-    (config.UPLOAD_DIR / name).write_bytes(resp.content)
+    name = f"{new_id()}.png"
+    try:
+        await asyncio.to_thread(validate_and_store, _ADHOC_SPEC, resp.content[:MAX_UPLOAD_BYTES + 1],
+                                config.UPLOAD_DIR / name)
+    except LibraryError as exc:
+        raise HTTPException(422, str(exc))
     return {"image_filename": name, "url": f"{config.PUBLIC_BASE_URL}/uploads/{name}"}
 
 
@@ -462,54 +585,247 @@ async def serve_upload(filename: str):
     return FileResponse(path)
 
 
+# --- scheduling ------------------------------------------------------------
+
+# Transcode time assumed before a channel has any history (queueing included).
+DEFAULT_TRANSCODE_S = {"h264": 8.0, "hevc": 20.0}
+START_MARGIN_S = 2.0
+MAX_OVERLAY_SECONDS = 6 * 3600
+
+
+def _resolve_art(overlay_type: str, asset_id: Optional[str],
+                 image_filename: Optional[str]) -> tuple:
+    """(image_filename, asset_id) for a new or edited overlay: a library image by
+    id, a file by name, or the type's default library image."""
+    if asset_id:
+        a = library.get(asset_id)
+        if a is None:
+            raise HTTPException(404, "asset not found")
+        if a["overlay_type"] != overlay_type:
+            raise HTTPException(422, f"that image belongs to {TYPES[a['overlay_type']].label}, "
+                                     f"not {TYPES[overlay_type].label}")
+        return a["filename"], a["id"]
+    if image_filename:
+        name = Path(image_filename).name
+        if not (config.UPLOAD_DIR / name).exists():
+            raise HTTPException(400, "image_filename not uploaded")
+        a = library.by_filename(name)
+        return name, (a["id"] if a else None)
+    d = library.default_for(overlay_type)
+    if d is None:
+        raise HTTPException(422, f"no image in the library for {overlay_type}")
+    return d["filename"], d["id"]
+
+
+async def _schedule_window(ch: Channel) -> dict:
+    """Where the stream is, and the earliest an overlay can start.
+
+    Segments up to the output edge are published and frozen; anything after it can
+    still be overlaid, provided its transcode (every variant, in parallel) finishes
+    before the segment is published. So the earliest start is the output edge plus
+    this channel's recent 90th-percentile transcode time plus a small margin."""
+    pl = await _channel_media(ch.id, ch.variants[0].origin_uri)
+    origin_edge = _live_edge_pdt(pl)
+    td = pl.target_duration or 6
+    codec = "hevc" if _is_hevc(ch) else "h264"
+    measured = pool.transcode_seconds(ch.id)
+    transcode_s = max(measured or 0.0, DEFAULT_TRANSCODE_S[codec] if measured is None else 2.0)
+    now = datetime.now(timezone.utc)
+    if origin_edge is None:
+        origin_edge = now
+    output_edge = _output_edge(ch, origin_edge, td)
+    earliest = output_edge + timedelta(seconds=transcode_s + START_MARGIN_S)
+    segments = []
+    for seg in pl.segments:
+        iv = _seg_interval(seg)
+        if iv is None or iv[1] <= output_edge:
+            continue
+        segments.append({"seq": seg.seq, "pdt": iv[0].isoformat(),
+                         "duration": seg.duration, "selectable": iv[0] >= earliest})
+    return {
+        "channel_id": ch.id,
+        "now": now.isoformat(),
+        "origin_edge_pdt": origin_edge.isoformat(),
+        "output_edge_pdt": output_edge.isoformat(),
+        "earliest_start_pdt": earliest.isoformat(),
+        "transcode_seconds": round(transcode_s, 2),
+        "transcode_measured": measured is not None,
+        "target_duration": td,
+        "buffer_segments": _effective_buffer(ch),
+        # Seconds the stream clock (PDT at the origin edge) runs behind wall clock.
+        # A normal packager is a few seconds behind; negative or very large means the
+        # encoder's clock is off and exact times will land off by that much.
+        "stream_clock_lag_s": round((now - origin_edge).total_seconds(), 2),
+        "upcoming_segments": segments,
+    }
+
+
+def _clash(channel_id: str, overlay_type: str, start: datetime, end: datetime,
+           exclude_id: Optional[str] = None) -> Optional[OverlayEvent]:
+    """Squeeze layouts rescale the video, so two can never overlap; graphics can."""
+    if overlay_type not in SQUEEZE_TYPES:
+        return None
+    for o in store.overlays_for_channel(channel_id):
+        if (o.id != exclude_id and o.enabled and o.overlay_type.value in SQUEEZE_TYPES
+                and o.start_pdt < end and o.end_pdt > start):
+            return o
+    return None
+
+
+def _validate_window(ch: Channel, overlay_type: str, start: datetime, end: datetime,
+                     window: dict, exclude_id: Optional[str] = None) -> None:
+    if end <= start:
+        raise HTTPException(422, "the overlay must end after it starts")
+    if (end - start).total_seconds() > MAX_OVERLAY_SECONDS:
+        raise HTTPException(422, "an overlay can last at most 6 hours")
+    earliest = datetime.fromisoformat(window["earliest_start_pdt"])
+    if start < earliest:
+        raise HTTPException(409, {
+            "code": "too_early",
+            "message": (f"That start is already being published or can't be transcoded in "
+                        f"time. The earliest possible start is "
+                        f"{earliest.isoformat(timespec='seconds')}."),
+            "earliest_start_pdt": window["earliest_start_pdt"],
+        })
+    other = _clash(ch.id, overlay_type, start, end, exclude_id)
+    if other is not None:
+        raise HTTPException(409, {
+            "code": "clash",
+            "message": (f"It overlaps the {other.overlay_type.value.replace('_', ' ')} "
+                        f"overlay {other.start_pdt.isoformat(timespec='seconds')} – "
+                        f"{other.end_pdt.isoformat(timespec='seconds')}. Only one squeeze "
+                        f"layout (L-band, bands, PIP) can be on air at a time; a logo can "
+                        f"be added on top of any of them."),
+            "overlay_id": other.id,
+        })
+
+
+@app.get("/api/channels/{channel_id}/schedule-window")
+async def schedule_window(channel_id: str):
+    ch = store.get_channel(channel_id)
+    if not ch or not ch.variants:
+        raise HTTPException(404, "channel not found")
+    try:
+        return await _schedule_window(ch)
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"origin fetch failed: {exc}")
+
+
+@app.get("/api/channels/{channel_id}/segments/{seq}/thumb.jpg")
+async def segment_thumb(channel_id: str, seq: int):
+    """A small still of an upcoming origin segment, for picking an exact start."""
+    ch = store.get_channel(channel_id)
+    if not ch or not ch.variants:
+        raise HTTPException(404, "channel not found")
+    out = config.SEGMENT_DIR / "_thumbs" / channel_id / f"{seq}.jpg"
+    if not out.exists():
+        v = min(ch.variants, key=lambda v: (v.bandwidth or 0))  # cheapest to decode
+        pl = await _channel_media(ch.id, v.origin_uri)
+        seg = next((s for s in pl.segments if s.seq == seq), None)
+        if seg is None:
+            raise HTTPException(404, "segment no longer in the origin window")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(".tmp.jpg")
+        proc = await asyncio.create_subprocess_exec(
+            config.FFMPEG, "-v", "error", "-y", "-i", seg.uri, "-frames:v", "1",
+            "-vf", "scale=320:-2", "-q:v", "5", str(tmp),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        await proc.communicate()
+        if proc.returncode != 0 or not tmp.exists():
+            raise HTTPException(502, "could not grab a frame from that segment")
+        tmp.replace(out)
+    return FileResponse(out, media_type="image/jpeg")
+
+
 @app.post("/api/overlays", response_model=OverlayEvent)
 async def create_overlay(req: CreateOverlayRequest):
-    if not store.get_channel(req.channel_id):
+    """Schedule an overlay at an exact stream time (PROGRAM-DATE-TIME)."""
+    ch = store.get_channel(req.channel_id)
+    if not ch or not ch.variants:
         raise HTTPException(404, "channel not found")
-    if not (config.UPLOAD_DIR / Path(req.image_filename).name).exists():
-        raise HTTPException(400, "image_filename not uploaded")
+    filename, asset_id = _resolve_art(req.overlay_type.value, req.asset_id, req.image_filename)
+    start, end = _aware(req.start_pdt), _aware(req.end_pdt)
+    window = await _schedule_window(ch)
+    _validate_window(ch, req.overlay_type.value, start, end, window)
     overlay = OverlayEvent(
         id=new_id(), channel_id=req.channel_id, overlay_type=req.overlay_type,
-        image_filename=req.image_filename,
-        start_pdt=_aware(req.start_pdt), end_pdt=_aware(req.end_pdt),
-        x_frac=req.x_frac, y_frac=req.y_frac, scale_frac=req.scale_frac)
+        image_filename=filename, asset_id=asset_id, start_pdt=start, end_pdt=end,
+        x_frac=req.x_frac, y_frac=req.y_frac, scale_frac=req.scale_frac,
+        options=dict(req.options or {}))
     store.add_overlay(overlay)
-    log.info("overlay created (absolute) id=%s ch=%s type=%s window=%s..%s",
+    log.info("overlay created (exact) id=%s ch=%s type=%s window=%s..%s art=%s",
              overlay.id, overlay.channel_id, overlay.overlay_type.value,
-             overlay.start_pdt.isoformat(), overlay.end_pdt.isoformat())
+             overlay.start_pdt.isoformat(), overlay.end_pdt.isoformat(), filename)
     await _broadcast({"type": "overlay_created", "overlay": overlay.model_dump(mode="json")})
     return overlay
 
 
 @app.post("/api/overlays/relative", response_model=OverlayEvent)
 async def create_overlay_relative(req: CreateOverlayRelativeRequest):
+    """Start an overlay N seconds after what viewers are seeing now (the output
+    edge). With ``clamp`` (the default) a start that is too soon moves to the
+    earliest possible one; without it, it is refused with that time."""
     ch = store.get_channel(req.channel_id)
     if not ch or not ch.variants:
         raise HTTPException(404, "channel not found")
-    if not (config.UPLOAD_DIR / Path(req.image_filename).name).exists():
-        raise HTTPException(400, "image_filename not uploaded")
-    pl = await _channel_media(req.channel_id, ch.variants[0].origin_uri)
-    edge = _live_edge_pdt(pl)
-    has_pdt = edge is not None
-    if edge is None:
-        edge = datetime.now(timezone.utc)
-    # Enforce a minimum lead so the segments are transcoded before they reach the
-    # buffer-held live edge (larger for HEVC). Clamp up rather than reject.
-    min_lead = _min_lead_seconds(pl.target_duration, ch)
-    start_in = max(float(req.start_in_seconds), float(min_lead))
-    start = edge + timedelta(seconds=start_in)
+    filename, asset_id = _resolve_art(req.overlay_type.value, req.asset_id, req.image_filename)
+    window = await _schedule_window(ch)
+    output_edge = datetime.fromisoformat(window["output_edge_pdt"])
+    earliest = datetime.fromisoformat(window["earliest_start_pdt"])
+    start = output_edge + timedelta(seconds=float(req.start_in_seconds))
+    if start < earliest and req.clamp:
+        start = earliest
     end = start + timedelta(seconds=req.duration_seconds)
+    _validate_window(ch, req.overlay_type.value, start, end, window)
     overlay = OverlayEvent(
         id=new_id(), channel_id=req.channel_id, overlay_type=req.overlay_type,
-        image_filename=req.image_filename, start_pdt=start, end_pdt=end,
-        x_frac=req.x_frac, y_frac=req.y_frac, scale_frac=req.scale_frac)
+        image_filename=filename, asset_id=asset_id, start_pdt=start, end_pdt=end,
+        x_frac=req.x_frac, y_frac=req.y_frac, scale_frac=req.scale_frac,
+        options=dict(req.options or {}))
     store.add_overlay(overlay)
-    log.info("overlay created (relative) id=%s ch=%s type=%s edge=%s "
-             "window=%s..%s (origin_has_pdt=%s)", overlay.id, overlay.channel_id,
-             overlay.overlay_type.value, edge.isoformat(),
-             overlay.start_pdt.isoformat(), overlay.end_pdt.isoformat(), has_pdt)
+    log.info("overlay created (relative) id=%s ch=%s type=%s output_edge=%s "
+             "window=%s..%s", overlay.id, overlay.channel_id, overlay.overlay_type.value,
+             output_edge.isoformat(), overlay.start_pdt.isoformat(),
+             overlay.end_pdt.isoformat())
     await _broadcast({"type": "overlay_created", "overlay": overlay.model_dump(mode="json")})
     return overlay
+
+
+@app.put("/api/overlays/{overlay_id}", response_model=OverlayEvent)
+async def update_overlay(overlay_id: str, req: UpdateOverlayRequest):
+    """Move, retime or change the art of an overlay that has not started yet. Its
+    revision is bumped, so segments already rendered for the old version are never
+    reused."""
+    o = store.get_overlay(overlay_id)
+    if o is None:
+        raise HTTPException(404, "overlay not found")
+    ch = store.get_channel(o.channel_id)
+    if not ch or not ch.variants:
+        raise HTTPException(404, "channel not found")
+    window = await _schedule_window(ch)
+    if o.start_pdt < datetime.fromisoformat(window["earliest_start_pdt"]):
+        raise HTTPException(409, {"code": "started",
+                                  "message": "This overlay has started (or is about to) and "
+                                             "can no longer be changed; delete it instead."})
+    start = _aware(req.start_pdt) if req.start_pdt else o.start_pdt
+    end = _aware(req.end_pdt) if req.end_pdt else o.end_pdt
+    if req.start_pdt and not req.end_pdt:
+        end = start + (o.end_pdt - o.start_pdt)   # moving keeps the duration
+    _validate_window(ch, o.overlay_type.value, start, end, window, exclude_id=o.id)
+    if req.asset_id or req.image_filename:
+        o.image_filename, o.asset_id = _resolve_art(o.overlay_type.value, req.asset_id,
+                                                    req.image_filename)
+    if req.options is not None:
+        o.options = dict(req.options)
+    if req.enabled is not None:
+        o.enabled = req.enabled
+    o.start_pdt, o.end_pdt = start, end
+    o.rev += 1
+    store.add_overlay(o)
+    log.info("overlay updated id=%s rev=%d window=%s..%s", o.id, o.rev,
+             start.isoformat(), end.isoformat())
+    await _broadcast({"type": "overlay_updated", "overlay": o.model_dump(mode="json")})
+    return o
 
 
 @app.get("/api/channels/{channel_id}/overlays")
@@ -817,51 +1133,97 @@ async def serve_master(channel_id: str, request: Request):
 
 # --- overlay coverage, jobs and the all-variants readiness gate ------------
 
-def _overlay_covering(overlays, seg) -> Optional[OverlayEvent]:
-    """Overlap-based coverage: a segment is overlaid if its own [start,end)
-    interval intersects the overlay window [start,end). This (vs the old
-    start-only test) makes the FULL requested duration get overlaid — the leading
-    partial segment and the trailing segment included — instead of only the
-    segments whose start happened to fall inside the window."""
+def _seg_interval(seg) -> Optional[tuple]:
     sp = _parse_pdt(seg.pdt)
     if sp is None:
         return None
-    se = sp + timedelta(seconds=seg.duration or 0.0)
-    for o in overlays:
-        if o.enabled and sp < o.end_pdt and se > o.start_pdt:
-            return o
-    return None
+    return sp, sp + timedelta(seconds=seg.duration or 0.0)
 
 
-def _overlay_anchors(overlays, pl) -> dict:
-    """overlay_id -> PDT of its earliest covered segment in this playlist. Used as
-    the mux anchor so every segment of one event gets a continuous, >=0
-    output_ts_offset (they splice together without a PTS gap/overlap)."""
-    anchors: dict = {}
-    for seg in pl.segments:
-        o = _overlay_covering(overlays, seg)
-        if o is None:
-            continue
-        sp = _parse_pdt(seg.pdt)
-        if sp is not None and (o.id not in anchors or sp < anchors[o.id]):
-            anchors[o.id] = sp
-    return anchors
+def _overlays_covering(overlays, seg) -> list:
+    """Every overlay whose window overlaps this segment, in compositing order:
+    the squeeze layout first (it rebuilds the frame), then graphics by start time.
+
+    Overlap-based, so the FULL requested duration is overlaid — the leading partial
+    segment and the trailing segment included — not only segments whose start
+    happens to fall inside the window."""
+    iv = _seg_interval(seg)
+    if iv is None:
+        return []
+    sp, se = iv
+    hits = [o for o in overlays if o.enabled and sp < o.end_pdt and se > o.start_pdt]
+    hits.sort(key=lambda o: (layer_order(o.overlay_type.value), o.start_pdt, o.id))
+    # Scheduling refuses overlapping squeezes; if one slipped through (an older
+    # row, a clock edit), keep only the first so the graph stays valid.
+    squeezes = [o for o in hits if o.overlay_type.value in SQUEEZE_TYPES]
+    return [o for o in hits if o.overlay_type.value not in SQUEEZE_TYPES or o is squeezes[0]]
+
+
+def _overlay_covering(overlays, seg) -> Optional[OverlayEvent]:
+    """The first covering overlay (kept for callers that need just one)."""
+    hits = _overlays_covering(overlays, seg)
+    return hits[0] if hits else None
+
+
+def comp_id(members: list) -> str:
+    """Stable id for the set of overlays composited onto a segment. A single
+    overlay at its first revision keeps its own id, so segment paths and keys are
+    exactly as before stacking existed; anything else hashes the set."""
+    if len(members) == 1 and members[0].rev == 0:
+        return members[0].id
+    key = "|".join(f"{o.id}@{o.rev}" for o in members)
+    return "c" + hashlib.sha1(key.encode()).hexdigest()[:23]
+
+
+def _composition(overlays, seg) -> tuple:
+    """(comp_id, members) for a segment, or (None, []) when nothing covers it."""
+    members = _overlays_covering(overlays, seg)
+    if not members:
+        return None, []
+    cid = comp_id(members)
+    store.register_comp(cid, [o.id for o in members])
+    return cid, members
+
+
+# Segments are at most this long in practice (HLS target durations are 2–10 s).
+_MAX_SEG_S = 30.0
+
+
+def comp_mux_anchor(members: list) -> datetime:
+    """The PTS origin for a composition: a fixed point just before its earliest
+    member starts. Every segment's output offset is measured from it, so
+    consecutive segments are continuous and the offset never depends on which
+    segments happen to be in the origin's playlist window.
+
+    (Measuring from the earliest covered segment still in the window, as before,
+    moved the anchor once an overlay outlived the window, and timestamps then
+    jumped backwards mid-overlay.) Any segment overlapping a member starts no
+    earlier than ``start - segment length``, so the offset is never negative."""
+    return min(o.start_pdt for o in members) - timedelta(seconds=_MAX_SEG_S)
+
+
+def _art_path(o: OverlayEvent) -> str:
+    return str(config.UPLOAD_DIR / Path(o.image_filename).name)
 
 
 def _make_overlay_job(channel_id: str, variant_index: int, vp, seg,
-                      overlay: OverlayEvent, anchor_pdt) -> Job:
+                      members: list, cid: str) -> Job:
     sp = _parse_pdt(seg.pdt)
-    duration = (overlay.end_pdt - overlay.start_pdt).total_seconds()
-    event_offset = (sp - overlay.start_pdt).total_seconds() if sp else 0.0
+    anchor_pdt = comp_mux_anchor(members)
+    layers = []
+    for o in members:
+        layers.append(Layer(
+            overlay_type=o.overlay_type.value,
+            event_offset=(sp - o.start_pdt).total_seconds() if sp else 0.0,
+            duration=(o.end_pdt - o.start_pdt).total_seconds(),
+            options=dict(o.options or {})))
     mux_offset = 0.0
     if sp is not None and anchor_pdt is not None:
         mux_offset = max(0.0, (sp - anchor_pdt).total_seconds())
     return Job(
         channel_id=channel_id, variant_index=variant_index,
-        overlay_id=overlay.id, seq=seg.seq, origin_url=seg.uri,
-        overlay_image=str(config.UPLOAD_DIR / overlay.image_filename),
-        vp=vp, overlay_type=overlay.overlay_type.value,
-        event_offset=event_offset, duration=duration,
+        overlay_id=cid, seq=seg.seq, origin_url=seg.uri, vp=vp,
+        images=[_art_path(o) for o in members], layers=layers,
         seg_duration=(seg.duration or 0.0), mux_offset=mux_offset)
 
 
@@ -908,11 +1270,10 @@ async def _prewarm_channel(ch: Channel) -> None:
             log.debug("prewarm origin fetch failed ch=%s v%s: %s", ch.id, vi, exc)
             continue
         vp = variant_video_params(variant)
-        anchors = _overlay_anchors(overlays, pl)
         for seg in pl.segments:
-            o = _overlay_covering(overlays, seg)
-            if o is not None:
-                pool.ensure(_make_overlay_job(ch.id, vi, vp, seg, o, anchors.get(o.id)))
+            cid, members = _composition(overlays, seg)
+            if cid is not None:
+                pool.ensure(_make_overlay_job(ch.id, vi, vp, seg, members, cid))
 
 
 async def _prewarm_loop() -> None:
@@ -980,38 +1341,35 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
     overlays = [o for o in store.overlays_for_channel(channel_id) if o.enabled]
     vp = variant_video_params(variant)
     tl = _timeline(channel_id, variant_index)
-    anchors = _overlay_anchors(overlays, pl)
-
     # Look-ahead safety net: make sure THIS variant's covered segments are queued
     # (the background pre-warm loop already queues every variant continuously).
     for seg in pl.segments:
-        ov = _overlay_covering(overlays, seg)
-        if ov is not None and seg.seq > tl.max_frozen_seq:
-            pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, ov,
-                                          anchors.get(ov.id)))
+        cid, members = _composition(overlays, seg)
+        if cid is not None and seg.seq > tl.max_frozen_seq:
+            pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, members, cid))
 
     def decide(seg):
         """origin / overlay(all-variants READY). Never returns None: we never
         stall the live edge waiting for a transcode. If the overlaid segment
         isn't ready on every variant yet, we publish the plain origin segment and
         log a skip — so playback never buffers on an overlay transition."""
-        ov = _overlay_covering(overlays, seg)
-        if ov is None:
+        cid, members = _composition(overlays, seg)
+        if cid is None:
             return ("origin", seg.uri, None)
-        pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, ov,
-                                      anchors.get(ov.id)))
-        ready, nready = _all_variants_ready(ch, ov.id, seg.seq)
-        # The first variant to freeze this seq commits the decision (overlay id
+        pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, members, cid))
+        ready, nready = _all_variants_ready(ch, cid, seg.seq)
+        # The first variant to freeze this seq commits the decision (composition id
         # when all variants are ready, else origin); every other variant AND the
         # audio/subtitle renditions follow that same committed decision, so the
         # #EXT-X-DISCONTINUITY lands on the same segment everywhere.
         decided = store.record_seq_decision(channel_id, seg.seq,
-                                            ov.id if ready else None)
+                                            cid if ready else None)
         if decided is not None:
-            store.mark_injected(decided, seg.seq)
+            for oid in store.comp_members(decided):
+                store.mark_injected(oid, seg.seq)
             rel = segment_path(channel_id, variant_index, decided, seg.seq)
             return ("overlay", rel, decided)
-        _log_skip(channel_id, ov.id, seg.seq, nready, len(ch.variants))
+        _log_skip(channel_id, cid, seg.seq, nready, len(ch.variants))
         return ("origin", seg.uri, None)
 
     before_max = tl.max_frozen_seq
@@ -1058,15 +1416,17 @@ async def debug_channel(channel_id: str, variant_index: int = 0):
     rows = []
     for seg in pl.segments:
         seg_pdt = _parse_pdt(seg.pdt)
-        covering = _overlay_covering(overlays, seg)  # overlap-based, matches serving
+        cid, members = _composition(overlays, seg)  # overlap-based, matches serving
         status = err = None
-        if covering is not None:
-            st = pool.status_of(channel_id, variant_index, covering.id, seg.seq)
+        if cid is not None:
+            st = pool.status_of(channel_id, variant_index, cid, seg.seq)
             status = st.value if st else None
-            err = pool.error_of(channel_id, variant_index, covering.id, seg.seq)
+            err = pool.error_of(channel_id, variant_index, cid, seg.seq)
         rows.append({
             "seq": seg.seq, "pdt": seg.pdt, "pdt_parsed": bool(seg_pdt),
-            "covered_by": covering.id if covering else None,
+            "covered_by": members[0].id if members else None,
+            "composition": cid,
+            "layers": [o.overlay_type.value for o in members],
             "transcode_status": status,
             "error": (err[:400] if err else None),
         })

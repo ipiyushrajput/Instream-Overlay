@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -36,22 +37,29 @@ class JobStatus(str, Enum):
 
 @dataclass
 class Job:
+    """One segment of one variant, rendered with every overlay that covers it.
+
+    ``overlay_id`` is the *composition* id: the overlay's own id when a single
+    overlay covers the segment (so paths and keys are unchanged from before
+    stacking), or a stable id for the set when several do."""
     channel_id: str
     variant_index: int
     overlay_id: str
     seq: int
     origin_url: str
-    overlay_image: str
     vp: VideoParams
-    overlay_type: str
-    event_offset: float  # segment start relative to overlay start (may be < 0)
-    duration: float      # total overlay-event duration (for the squeeze easing)
-    seg_duration: float  # this segment's own length (for the art fade sync)
-    mux_offset: float    # >=0 output_ts_offset so event segments stay continuous
+    images: list          # art per layer, same order as ``layers``
+    layers: list          # codecs.Layer per covering overlay
+    seg_duration: float   # this segment's own length (for the art fade sync)
+    mux_offset: float     # >=0 output_ts_offset so the composition stays continuous
 
     @property
     def key(self) -> tuple:
         return (self.channel_id, self.variant_index, self.overlay_id, self.seq)
+
+    @property
+    def overlay_type(self) -> str:
+        return "+".join(ly.overlay_type for ly in self.layers)
 
 
 def _out_path(channel_id: str, variant_index: int, overlay_id: str, seq: int) -> Path:
@@ -67,6 +75,10 @@ class TranscodePool:
         # When each key was last touched, so finished work can be forgotten.
         self._seen: dict[tuple, float] = {}
         self._tasks: list[asyncio.Task] = []
+        # Recent wall-clock transcode times per channel (seconds, queueing
+        # included), so the scheduler can say how soon an overlay can start.
+        self._durations: dict[str, deque] = {}
+        self._queued_at: dict[tuple, float] = {}
         self._status_cb: Optional[Callable[[dict], Awaitable[None]]] = None
 
     def set_status_callback(self, cb: Callable[[dict], Awaitable[None]]) -> None:
@@ -95,6 +107,15 @@ class TranscodePool:
             log.info("pruned %d settled transcode record(s); %d tracked",
                      len(stale), len(self._status))
         return len(stale)
+
+    def transcode_seconds(self, channel_id: str, pct: float = 0.9) -> Optional[float]:
+        """The ``pct`` percentile of this channel's recent transcode times, from
+        queueing to done, or None with no history yet."""
+        d = self._durations.get(channel_id)
+        if not d:
+            return None
+        ordered = sorted(d)
+        return ordered[min(len(ordered) - 1, int(pct * len(ordered)))]
 
     def tracked(self) -> int:
         """How many transcode records are held, so health can show the prune
@@ -140,6 +161,7 @@ class TranscodePool:
             self._set(job.key, JobStatus.READY)
             return JobStatus.READY
         self._set(job.key, JobStatus.PENDING)
+        self._queued_at[job.key] = time.monotonic()
         self._queue.put_nowait(job)
         log.info("transcode QUEUED  ch=%s v%s seq=%s overlay=%s qdepth=%d origin=%s",
                  job.channel_id, job.variant_index, job.seq, job.overlay_id,
@@ -171,11 +193,13 @@ class TranscodePool:
             try:
                 out = _out_path(*job.key)
                 ok, err = await transcode_segment(
-                    job.origin_url, job.overlay_image, job.vp, job.overlay_type,
-                    job.event_offset, job.duration, job.seg_duration,
-                    job.mux_offset, out)
+                    job.origin_url, job.images, job.vp, job.layers,
+                    job.seg_duration, job.mux_offset, out)
                 ms = int((time.monotonic() - started) * 1000)
+                queued = self._queued_at.pop(job.key, started)
                 if ok:
+                    self._durations.setdefault(job.channel_id, deque(maxlen=60)).append(
+                        time.monotonic() - queued)
                     self._set(job.key, JobStatus.READY)
                     size = out.stat().st_size if out.exists() else 0
                     log.info("transcode DONE    ch=%s v%s seq=%s overlay=%s in %dms "
@@ -195,6 +219,7 @@ class TranscodePool:
                               job.channel_id, job.variant_index, job.seq, exc)
                 await self._emit(job, JobStatus.FAILED, str(exc))
             finally:
+                self._queued_at.pop(job.key, None)
                 self._queue.task_done()
 
 
