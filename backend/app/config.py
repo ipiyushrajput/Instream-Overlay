@@ -1,18 +1,48 @@
 """Runtime configuration for the overlay backend.
 
-Values can be overridden with environment variables so the same code runs both
-against the local origin simulator (in this environment) and against a real
-CloudFront/transmit origin on the user's own machine.
+Every value comes from the environment, loaded from a .env file beside the
+backend if one exists, so the same code runs against the local origin simulator
+or a real CDN origin without edits.
+
+Secrets have NO defaults on purpose. A password written here would be committed
+to the repository, and a default that silently works is a default nobody sets.
+Anything secret is declared in SECRETS below and the app refuses to start
+without it, naming what is missing. See .env.example.
 """
 from __future__ import annotations
 
 import logging
 import logging.handlers
 import os
+from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Repo root = .../<repo>/backend/app/config.py -> parents[2]
 REPO_ROOT = Path(__file__).resolve().parents[2]
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_dotenv() -> None:
+    """Load backend/.env (then repo-root .env) into the environment.
+
+    Real environment variables already set always win, so a container or a
+    systemd unit can override the file without editing it.
+    """
+    try:
+        from dotenv import load_dotenv
+    except ImportError:  # python-dotenv is optional; env vars still work
+        return
+    for candidate in (BACKEND_ROOT / ".env", REPO_ROOT / ".env"):
+        if candidate.is_file():
+            load_dotenv(candidate, override=False)
+
+
+_load_dotenv()
+
+
+class ConfigError(RuntimeError):
+    """A required setting is missing, so the process should not start."""
 
 
 def _int(name: str, default: int) -> int:
@@ -22,14 +52,99 @@ def _int(name: str, default: int) -> int:
         return default
 
 
-# Where transcoded overlay segments and uploaded overlay images live.
-DATA_DIR = Path(os.environ.get("OVERLAY_DATA_DIR", "/tmp/instream-overlay-data"))
+def _bool(name: str, default: bool) -> bool:
+    # Empty means unset, as for _str: `OVERLAY_VERIFY_TLS=` must not turn
+    # certificate checking off.
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+def _str(name: str, default: str) -> str:
+    """An empty value means unset: a .env line such as `OVERLAY_DATA_DIR=` is
+    a placeholder, and Path("") would silently be the working directory."""
+    value = os.environ.get(name, "").strip()
+    return value or default
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(_str(name, str(default)))
+    except ValueError:
+        return default
+
+
+# Where transcoded overlay segments and uploaded overlay images live. Defaults
+# beside the backend rather than in a temp directory, which is wiped on reboot
+# and differs per operating system.
+DATA_DIR = Path(_str("OVERLAY_DATA_DIR", str(BACKEND_ROOT / "data")))
 SEGMENT_DIR = DATA_DIR / "segments"
 UPLOAD_DIR = DATA_DIR / "uploads"
 
-# Public base URL of THIS backend, used when rewriting manifests so players and
-# hls.js fetch our child manifests / overlaid segments from the right host.
-PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://107.109.131.68:8000").rstrip("/")
+# --- environments ------------------------------------------------------------
+# TVPS_ENV names one row below: where this deployment's UI is served from and
+# which browser origins may call it. Domains are not secrets, so they live here;
+# .env only names the row (and may override a value). Same model as RBA's
+# RBA_ENV table.
+
+
+@dataclass(frozen=True)
+class Environment:
+    name: str
+    origin: str                      # scheme://host[:port] the browser uses
+    cors_origins: tuple[str, ...]
+
+
+ENVIRONMENTS: dict[str, Environment] = {
+    # Vite dev server (5173) or the local nginx site (8070).
+    "local": Environment(
+        "local", "http://127.0.0.1:5173",
+        ("http://127.0.0.1:5173", "http://localhost:5173",
+         "http://127.0.0.1:8070", "http://localhost:8070"),
+    ),
+    "dev": Environment(
+        "dev", "https://tvplus-self-serve-dev.samsungcloud.tv",
+        ("https://tvplus-self-serve-dev.samsungcloud.tv",),
+    ),
+    # Domains not issued yet: TVPS_PUBLIC_ORIGIN must be set in .env, and
+    # require_settings() refuses to start until it is.
+    "stg": Environment("stg", "", ()),
+    "prd": Environment("prd", "", ()),
+}
+
+ENV_NAME = os.environ.get("TVPS_ENV", "local").strip().lower() or "local"
+ENVIRONMENT = ENVIRONMENTS.get(ENV_NAME)
+
+# The path everything is served under behind nginx: UI at /tvpstudio/, API at
+# /tvpstudio/api, playback at /tvpstudio/hls … The backend's own routes stay
+# unprefixed; nginx strips the prefix on the way in.
+BASE_PATH = "/" + _str("TVPS_BASE_PATH", "/tvpstudio").strip().strip("/")
+if BASE_PATH == "/":
+    BASE_PATH = ""
+
+PUBLIC_ORIGIN = (os.environ.get("TVPS_PUBLIC_ORIGIN", "").strip()
+                 or (ENVIRONMENT.origin if ENVIRONMENT else "")).rstrip("/")
+
+# Where uvicorn binds (systemd passes these through; nginx proxies to them).
+HOST = _str("TVPS_HOST", "127.0.0.1")
+PORT = _int("TVPS_PORT", 8030)
+
+# Public base URL of THIS service as a viewer reaches it, used when rewriting
+# manifests so players fetch our child manifests and overlaid segments from the
+# right place. Derived as origin + base path; set PUBLIC_BASE_URL explicitly to
+# bypass nginx (e.g. http://<ip>:8030 with no prefix).
+PUBLIC_BASE_URL = (os.environ.get("PUBLIC_BASE_URL", "").strip()
+                   or f"{PUBLIC_ORIGIN}{BASE_PATH}").rstrip("/")
+# The path part of PUBLIC_BASE_URL ("/tvpstudio", or "" without nginx). Overlay
+# segments are referenced by path so a player stays on the origin it used for
+# the playlist; the path has to carry the prefix or it falls outside nginx.
+PUBLIC_PATH = urlsplit(PUBLIC_BASE_URL).path.rstrip("/")
+
+_cors_override = [o.strip().rstrip("/")
+                  for o in os.environ.get("TVPS_CORS_ORIGINS", "").split(",") if o.strip()]
+CORS_ORIGINS: list[str] = _cors_override or (
+    list(ENVIRONMENT.cors_origins) if ENVIRONMENT else [])
 
 # How far behind the live edge we hold our manifest, in segments. This is the
 # processing headroom that lets the worker transcode overlay segments before a
@@ -43,7 +158,7 @@ HEVC_EXTRA_BUFFER = _int("OVERLAY_HEVC_EXTRA_BUFFER", 3)
 
 # How often the background pre-warm loop re-fetches each origin child playlist and
 # queues overlay transcodes for segments that just appeared (seconds).
-PREWARM_INTERVAL = float(os.environ.get("OVERLAY_PREWARM_INTERVAL", "1.5"))
+PREWARM_INTERVAL = _float("OVERLAY_PREWARM_INTERVAL", 1.5)
 
 # Max concurrent ffmpeg transcodes. Overlay windows fan out one job per variant
 # per segment; enough workers to run all variants of a segment in parallel keeps
@@ -53,13 +168,13 @@ MAX_TRANSCODE_WORKERS = _int("OVERLAY_MAX_WORKERS", 6)
 # httpx timeout (seconds) for fetching origin manifests/segments.
 ORIGIN_TIMEOUT = _int("OVERLAY_ORIGIN_TIMEOUT", 15)
 
-FFMPEG = os.environ.get("FFMPEG_BIN", "ffmpeg")
-FFPROBE = os.environ.get("FFPROBE_BIN", "ffprobe")
+FFMPEG = _str("FFMPEG_BIN", "ffmpeg")
+FFPROBE = _str("FFPROBE_BIN", "ffprobe")
 
 # Encoder speed/quality for the overlaid (squeezed) segments. The squeeze
 # animation + matching the origin codec (esp. HEVC) is CPU-heavy, so default to
 # a fast preset; raise quality (slower preset / lower CRF) if you have headroom.
-ENCODER_PRESET = os.environ.get("OVERLAY_ENCODER_PRESET", "ultrafast")
+ENCODER_PRESET = _str("OVERLAY_ENCODER_PRESET", "ultrafast")
 ENCODER_CRF = _int("OVERLAY_ENCODER_CRF", 28)
 # Per-encode thread cap (0 = let ffmpeg choose). Short segments encode fastest
 # with a few threads each so several variants can run in parallel without
@@ -70,37 +185,79 @@ ENCODER_THREADS = _int("OVERLAY_ENCODER_THREADS", 1)
 # offload the encode to the GPU to cut transcode time on a slow CPU. Both accept
 # CPU-filtered frames as-is, so no filter changes are needed, and if the hardware
 # encode fails at runtime we automatically retry that segment in software.
-HWACCEL = os.environ.get("OVERLAY_HWACCEL", "qsv").strip().lower()
+# Defaults to software: a server (EC2) has no Quick Sync, and a hardware attempt
+# that fails is paid for on every segment before the software retry. Set qsv or
+# nvenc in .env on a machine that has the device.
+HWACCEL = _str("OVERLAY_HWACCEL", "none").lower()
 # Squeeze in/out animation durations (seconds).
-SQUEEZE_IN = float(os.environ.get("OVERLAY_SQUEEZE_IN", "0.6"))
-SQUEEZE_OUT = float(os.environ.get("OVERLAY_SQUEEZE_OUT", "0.6"))
+SQUEEZE_IN = _float("OVERLAY_SQUEEZE_IN", 0.6)
+SQUEEZE_OUT = _float("OVERLAY_SQUEEZE_OUT", 0.6)
 
-# Verify TLS certificates when fetching origin manifests. Many live origins sit
-# behind CDNs with chains the host can't validate, so this defaults to off.
-# Set OVERLAY_VERIFY_TLS=1 to re-enable verification.
-VERIFY_TLS = os.environ.get("OVERLAY_VERIFY_TLS", "0") not in ("0", "false", "False", "")
+# Verify TLS certificates when fetching origin manifests. On by default: an
+# unverified fetch is a silent opening for anyone between us and the origin to
+# substitute the stream. Set OVERLAY_VERIFY_TLS=0 only for a origin whose chain
+# the host genuinely cannot validate, and treat that as temporary.
+VERIFY_TLS = _bool("OVERLAY_VERIFY_TLS", True)
+
+
+# --- retention -------------------------------------------------------------
+# Transcoded overlay segments are written per variant per segment and are only
+# ever needed while they sit inside the output DVR window. Without a sweep they
+# accumulate until the disk fills, so anything older than this is deleted.
+SEGMENT_RETENTION_SECONDS = _int("OVERLAY_SEGMENT_RETENTION", 1800)
+# How often the sweeper runs (seconds).
+RETENTION_INTERVAL = _int("OVERLAY_RETENTION_INTERVAL", 300)
+# Free space below which health reports degraded (MB).
+MIN_FREE_DISK_MB = _int("OVERLAY_MIN_FREE_DISK_MB", 2048)
 
 
 # --- MySQL ----------------------------------------------------------------
-DB_HOST = os.environ.get("DB_HOST", "localhost")
-DB_PORT = _int("DB_PORT", 3306)
-DB_USER = os.environ.get("DB_USER", "root")
-DB_PASS = os.environ.get("DB_PASS", "Piyush@23")
-DB_NAME = os.environ.get("DB_NAME", "instream_overlay")
 # Set DB_ENABLED=0 to run purely in-memory (no MySQL required).
-DB_ENABLED = os.environ.get("DB_ENABLED", "1") not in ("0", "false", "False", "")
+DB_ENABLED = _bool("DB_ENABLED", True)
+DB_HOST = _str("DB_HOST", "localhost")
+DB_PORT = _int("DB_PORT", 3306)
+DB_USER = _str("DB_USER", "root")
+DB_NAME = _str("DB_NAME", "instream_overlay")
+# No default: a password committed to source is a leaked password, and one that
+# silently works is one nobody ever sets. Required only when the DB is enabled.
+DB_PASS = os.environ.get("DB_PASS")
+
+# name -> why it is needed, checked by require_settings() at startup.
+SECRETS = {"DB_PASS": "the MySQL password (set DB_ENABLED=0 to run in-memory)"}
+
+
+def require_settings() -> None:
+    """Fail fast, naming every missing setting at once rather than crashing on
+    first use with a driver error that does not say what to fix."""
+    missing = []
+    if ENVIRONMENT is None:
+        missing.append(f"  TVPS_ENV — '{ENV_NAME}' is not one of: {', '.join(ENVIRONMENTS)}")
+    elif not PUBLIC_BASE_URL.startswith(("http://", "https://")):
+        missing.append(
+            f"  TVPS_PUBLIC_ORIGIN — environment '{ENV_NAME}' has no domain yet;"
+            " set it to the https:// origin this deployment is served from")
+    if DB_ENABLED:
+        for name, why in SECRETS.items():
+            if not os.environ.get(name):
+                missing.append(f"  {name} — {why}")
+    if missing:
+        raise ConfigError(
+            "Missing required configuration:\n" + "\n".join(missing)
+            + f"\n\nSet them in {BACKEND_ROOT / '.env'} (copy .env.example) or"
+              " in the environment."
+        )
 
 
 def db_url(include_db: bool = True) -> str:
     from urllib.parse import quote_plus
-    auth = f"{quote_plus(DB_USER)}:{quote_plus(DB_PASS)}"
+    auth = f"{quote_plus(DB_USER)}:{quote_plus(DB_PASS or '')}"
     base = f"mysql+pymysql://{auth}@{DB_HOST}:{DB_PORT}"
     return f"{base}/{DB_NAME}" if include_db else base
 
 
-LOG_LEVEL = os.environ.get("OVERLAY_LOG_LEVEL", "INFO").upper()
+LOG_LEVEL = _str("OVERLAY_LOG_LEVEL", "INFO").upper()
 # Logs live in <repo>/logs by default (sibling of backend/ and frontend/).
-LOG_DIR = Path(os.environ.get("OVERLAY_LOG_DIR", REPO_ROOT / "logs"))
+LOG_DIR = Path(_str("OVERLAY_LOG_DIR", str(REPO_ROOT / "logs")))
 
 
 def ensure_dirs() -> None:

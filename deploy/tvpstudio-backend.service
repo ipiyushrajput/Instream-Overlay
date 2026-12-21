@@ -1,0 +1,58 @@
+[Unit]
+Description=TV Plus STUDIO (Instream-Overlay) — backend
+Documentation=https://github.com/ipiyushrajput/Instream-Overlay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=tvpstudio
+Group=tvpstudio
+WorkingDirectory=/opt/tvpstudio/backend
+
+# Defaults for the two values ExecStart expands; backend/.env overrides them. Credentials
+# live only in that file: owned by tvpstudio, mode 0600. systemd reads it before the app
+# does, so its parsing applies — a value containing quotes, backslashes or spaces goes in
+# single quotes (DB_PASS='p@ss word').
+Environment=TVPS_HOST=127.0.0.1
+Environment=TVPS_PORT=8030
+EnvironmentFile=/opt/tvpstudio/backend/.env
+
+ExecStart=/opt/tvpstudio/backend/.venv/bin/uvicorn app.main:app \
+    --host ${TVPS_HOST} \
+    --port ${TVPS_PORT} \
+    --workers 1 \
+    --timeout-graceful-shutdown 30 \
+    --proxy-headers \
+    --forwarded-allow-ips 127.0.0.1
+
+# One worker, one instance, on purpose: each channel's published playlist timeline, the
+# transcode pool and the origin cache live in this process. A second worker or instance would
+# publish a different timeline for the same channel and the player would stall.
+
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=45
+# ffmpeg children die with the backend, or a restart leaks encoders writing segments nobody
+# will serve.
+KillMode=control-group
+
+# Six parallel encodes fit comfortably; the cap stops a runaway encode from taking the host.
+MemoryMax=6G
+MemoryHigh=5G
+TasksMax=4096
+LimitNOFILE=65535
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+ReadWritePaths=/var/lib/tvpstudio /var/log/tvpstudio
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tvpstudio-backend
+
+[Install]
+WantedBy=multi-user.target

@@ -1,81 +1,80 @@
-import React, { useState } from "react";
-import { Routes, Route, NavLink } from "react-router-dom";
+import React, { useEffect, useState } from "react";
+import { Routes, Route, Navigate } from "react-router-dom";
+import { Sidebar, useRailCollapsed } from "./components/layout/Sidebar";
+import { api } from "./api.js";
 import Register from "./pages/Register.jsx";
 import ChannelList from "./pages/ChannelList.jsx";
 import ApiPage from "./pages/ApiPage.jsx";
 import Insights from "./pages/Insights.jsx";
 import ChannelConsole from "./pages/ChannelConsole.jsx";
-import {
-  IconApi, IconChannels, IconCollapse, IconExpand, IconInsights, IconRegister,
-} from "./Icons.jsx";
 
-const SAMSUNG_LOGO =
-  "https://images.samsung.com/is/image/samsung/assets/in/tvs/smart-tv/samsung-tv-plus/samsung-tv-plus-icon.jpg";
+// What the rail's health chip says about each degraded dependency.
+const DEGRADED = {
+  database: "The database cannot be reached; channels and overlays are not being saved.",
+  ffmpeg: "ffmpeg is missing, so overlays cannot be transcoded.",
+  ffprobe: "ffprobe is missing, so channels cannot be probed.",
+  disk: "Disk space is low; transcoded segments may stop being written.",
+};
 
-const NAV = [
-  ["/", "Register channel", IconRegister, true],
-  ["/channels", "Channels", IconChannels, false],
-  ["/insights", "Insights", IconInsights, false],
-  ["/api", "API explorer", IconApi, false],
-];
+/** The backend's health, polled for the rail — the same chip StreamLens shows. */
+function useRailHealth() {
+  const [health, setHealth] = useState(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      try {
+        const h = await api.health();
+        if (alive) { setHealth(h); setFailed(false); }
+      } catch (e) {
+        // /api/health answers 503 with a JSON body when degraded; req() throws on !ok,
+        // so fetch the body directly to keep the detail.
+        try {
+          const res = await fetch(`${api.healthUrl}`);
+          const body = await res.json();
+          if (alive) { setHealth(body); setFailed(false); }
+        } catch { if (alive) setFailed(true); }
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 15000);
+    return () => { alive = false; clearInterval(timer); };
+  }, []);
+
+  if (failed) return { ok: false, label: "Backend offline", detail: "The backend is not answering." };
+  if (!health) return { ok: true, label: "Checking", detail: "Asking the backend for its status…" };
+  const degraded = health.degraded || [];
+  if (degraded.length) {
+    return {
+      ok: false,
+      label: "Degraded",
+      detail: degraded.map((d) => DEGRADED[d] || `${d} is failing.`).join(" "),
+    };
+  }
+  const env = (health.env || "local").toUpperCase();
+  return { ok: true, label: `Healthy · ${env}`, detail: `${health.channels ?? 0} channel(s) · database, ffmpeg and disk OK.` };
+}
 
 export default function App() {
-  const [collapsed, setCollapsed] = useState(
-    () => localStorage.getItem("sidebarCollapsed") === "1");
-
-  function toggle() {
-    setCollapsed((c) => {
-      const next = !c;
-      localStorage.setItem("sidebarCollapsed", next ? "1" : "0");
-      return next;
-    });
-  }
+  const [collapsed, setCollapsed] = useRailCollapsed();
+  const health = useRailHealth();
 
   return (
-    <div className={`shell ${collapsed ? "collapsed" : ""}`}>
-      <aside className="sidebar">
-        <div className="side-top">
-          <div className="brand">
-            <img className="logo-img" src={SAMSUNG_LOGO} alt="Samsung TV Plus"
-                 onError={(e) => { e.currentTarget.style.display = "none"; }} />
-            {!collapsed && (
-              <div className="brand-txt">
-                <h1>TV Plus STUDIO</h1>
-                <div className="sub">Instream Overlays</div>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <nav className="side-nav" aria-label="Sections">
-          {NAV.map(([to, label, Icon, end]) => (
-            <NavLink key={to} to={to} end={end} title={collapsed ? label : undefined}
-                     className={({ isActive }) => `side-link ${isActive ? "active" : ""}`}>
-              <span className="side-ic"><Icon size={18} /></span>
-              {!collapsed && <span className="side-label">{label}</span>}
-            </NavLink>
-          ))}
-        </nav>
-
-        <div className="side-bottom">
-          <button className="side-toggle" onClick={toggle}
-                  title={collapsed ? "Expand" : "Collapse"}
-                  aria-label={collapsed ? "Expand the navigation rail" : "Collapse the navigation rail"}>
-            <span className="side-ic">
-              {collapsed ? <IconExpand size={18} /> : <IconCollapse size={18} />}
-            </span>
-            {!collapsed && <span className="side-label">Collapse</span>}
-          </button>
-        </div>
-      </aside>
-
-      <main className="content">
+    <div className="min-h-full">
+      <Sidebar collapsed={collapsed} onToggle={() => setCollapsed(!collapsed)} health={health} />
+      <main
+        className="min-h-screen transition-[margin] duration-150"
+        style={{ marginLeft: collapsed ? 72 : 232 }}
+      >
         <Routes>
           <Route path="/" element={<Register />} />
           <Route path="/channels" element={<ChannelList />} />
           <Route path="/insights" element={<Insights />} />
-          <Route path="/api" element={<ApiPage />} />
+          <Route path="/api-docs" element={<ApiPage />} />
+          {/* The page used to live at /api, which nginx now owns for the REST API. */}
+          <Route path="/api" element={<Navigate to="/api-docs" replace />} />
           <Route path="/channel/:id" element={<ChannelConsole />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
     </div>

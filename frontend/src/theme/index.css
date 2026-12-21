@@ -1,0 +1,287 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Signal Clarity.
+ *
+ * Broad white fields separate decisions from measurements; a stable dark rail anchors the
+ * operator. Monospace is reserved for machine evidence — manifests, timestamps, HTTP
+ * information, identifiers and raw system output — and never used for navigation or prose.
+ */
+
+:root {
+  color-scheme: light;
+  --rail-width: 232px;
+  --rail-width-collapsed: 72px;
+  --header-height: 76px;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: theme('colors.surface.sunken');
+  color: theme('colors.ink.DEFAULT');
+  font-family: theme('fontFamily.sans');
+  font-size: 14px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+*:focus-visible {
+  outline: 2px solid theme('colors.brand.600');
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* Dense panels scroll often; a quiet scrollbar keeps the evidence in focus. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: theme('colors.surface.lineStrong') transparent;
+}
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+*::-webkit-scrollbar-thumb {
+  background: theme('colors.surface.lineStrong');
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+
+@layer components {
+  /* --- surfaces ---------------------------------------------------------- */
+
+  .card {
+    @apply rounded-card border border-surface-line bg-white shadow-card;
+  }
+
+  .card-pad {
+    @apply px-5 py-4;
+  }
+
+  .card-header {
+    @apply flex flex-wrap items-start justify-between gap-3 px-5 pb-3 pt-4;
+  }
+
+  .card-title {
+    @apply text-card text-ink;
+  }
+
+  .card-subtitle {
+    @apply text-small text-ink-muted;
+  }
+
+  .card-divider {
+    @apply border-t border-surface-line;
+  }
+
+  /* --- typography -------------------------------------------------------- */
+
+  .label {
+    @apply text-label uppercase text-ink-muted;
+  }
+
+  .metric {
+    @apply font-mono text-metric tabular-nums text-ink;
+  }
+
+  .mono {
+    @apply font-mono text-micro;
+  }
+
+  .section-title {
+    @apply text-section text-ink;
+  }
+
+  /* --- controls ---------------------------------------------------------- */
+
+  .btn {
+    @apply inline-flex select-none items-center justify-center gap-2 rounded-tile border
+      border-transparent px-3.5 py-2 text-small font-semibold transition-colors duration-150
+      disabled:cursor-not-allowed disabled:opacity-45;
+  }
+
+  .btn-primary {
+    @apply btn bg-brand-600 text-white hover:bg-brand-700;
+  }
+
+  .btn-accent {
+    @apply btn bg-pink-500 text-white hover:bg-pink-600;
+  }
+
+  .btn-ghost {
+    @apply btn border-surface-line bg-white text-ink hover:border-surface-lineStrong
+      hover:bg-surface-sunken;
+  }
+
+  .btn-quiet {
+    @apply btn px-2.5 py-1.5 text-micro font-semibold text-brand-600 hover:bg-brand-50;
+  }
+
+  .btn-sm {
+    @apply px-2.5 py-1.5 text-micro;
+  }
+
+  .input {
+    @apply w-full rounded-tile border border-surface-line bg-white px-3 py-2 text-body text-ink
+      transition-colors duration-150 placeholder:text-ink-faint
+      hover:border-surface-lineStrong focus:border-brand-600 focus:outline-none
+      focus:ring-4 focus:ring-brand-600/10 disabled:bg-surface-sunken disabled:text-ink-muted;
+  }
+
+  .input-mono {
+    @apply input font-mono text-small;
+  }
+
+  .field-label {
+    @apply mb-1.5 block text-label uppercase text-ink-muted;
+  }
+
+  /* --- chips ------------------------------------------------------------- */
+
+  .chip {
+    @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-pill border px-2 py-0.5
+      text-label uppercase;
+  }
+
+  .chip-neutral {
+    @apply chip border-surface-line bg-surface-sunken text-ink-muted;
+  }
+
+  .chip-blue {
+    @apply chip border-brand-200 bg-brand-50 text-brand-600;
+  }
+
+  .chip-violet {
+    @apply chip border-violet-200 bg-violet-50 text-violet-500;
+  }
+
+  .chip-pink {
+    @apply chip border-pink-200 bg-pink-50 text-pink-600;
+  }
+
+  .chip-clean {
+    @apply chip border-clean-100 bg-clean-50 text-clean-600;
+  }
+
+  /* --- tables ------------------------------------------------------------ */
+
+  .table {
+    @apply w-full border-collapse text-body;
+  }
+
+  .table thead th {
+    @apply whitespace-nowrap border-b border-surface-line bg-white px-5 py-2.5 text-left
+      text-label uppercase text-ink-muted;
+  }
+
+  .table tbody td {
+    @apply border-b border-surface-line px-5 py-3.5 align-middle;
+  }
+
+  .table tbody tr:last-child td {
+    @apply border-b-0;
+  }
+
+  .table tbody tr {
+    @apply transition-colors duration-150;
+  }
+
+  .table-hover tbody tr:hover {
+    @apply bg-surface-sunken;
+  }
+
+  /* --- evidence ---------------------------------------------------------- */
+
+  .evidence {
+    @apply rounded-tile border border-surface-line bg-surface-raised p-3 font-mono text-micro
+      leading-relaxed text-ink-soft;
+  }
+
+  .manifest-pane {
+    resize: vertical;
+    overflow: auto;
+    min-height: 180px;
+  }
+
+  /* Panels are hidden rather than unmounted, so the video element and its socket survive. */
+  .panel-hidden {
+    display: none !important;
+  }
+}
+
+/*
+ * TV Plus STUDIO addition — the live DVR timeline. Everything above this block is
+ * Rebuffer-Analyzer's theme verbatim; StreamLens has no equivalent of this track, so it is
+ * built here from the same tokens. Keep additions in this block so the rest can be
+ * re-copied from StreamLens without a merge.
+ */
+@layer components {
+  .tl-track {
+    @apply relative h-16 overflow-hidden rounded-card border border-surface-line bg-surface-raised;
+  }
+  .tl-rail {
+    @apply absolute inset-x-0 top-[34px] z-0 h-2 bg-surface-line;
+  }
+  .tl-played {
+    @apply absolute top-[34px] z-[1] h-2 bg-brand-600;
+  }
+  .tl-latency {
+    @apply absolute top-[34px] z-[1] h-2;
+    background: repeating-linear-gradient(
+      45deg,
+      theme('colors.violet.100'),
+      theme('colors.violet.100') 5px,
+      theme('colors.violet.50') 5px,
+      theme('colors.violet.50') 10px
+    );
+  }
+  .tl-ev {
+    @apply absolute top-[26px] z-[2] flex h-6 items-center justify-center overflow-hidden
+      whitespace-nowrap rounded-[6px] bg-brand-600 text-[10px] font-semibold uppercase
+      tracking-[0.06em] text-white;
+  }
+  /* On air is an intervention, so it carries the spectrum. */
+  .tl-ev-on {
+    @apply animate-pulse bg-spectrum;
+  }
+  .tl-live {
+    @apply absolute inset-y-1.5 z-[4] w-0.5 -translate-x-1/2 bg-pink-500;
+  }
+  .tl-live-lbl {
+    @apply absolute -top-0.5 left-1.5 whitespace-nowrap rounded px-[3px] text-[10px]
+      font-semibold uppercase tracking-[0.06em] text-pink-500;
+    background: rgba(255, 255, 255, 0.88);
+  }
+  .tl-play {
+    @apply absolute top-5 z-[5] h-9 w-1 -translate-x-1/2 rounded-[3px] bg-ink;
+    box-shadow: 0 0 0 4px rgba(11, 16, 32, 0.1);
+  }
+  .tl-axis {
+    @apply relative mt-2 h-5;
+  }
+  .tl-mark {
+    @apply absolute -translate-x-1/2 whitespace-nowrap text-[11px] font-semibold;
+  }
+}
+
+@layer utilities {
+  .text-gradient {
+    background: theme('backgroundImage.spectrum');
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}

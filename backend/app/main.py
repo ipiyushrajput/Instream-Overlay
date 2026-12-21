@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shutil
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -14,9 +15,10 @@ import httpx
 from fastapi import (FastAPI, File, HTTPException, Request, UploadFile, WebSocket,
                      WebSocketDisconnect)
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Response
 from fastapi.responses import FileResponse, PlainTextResponse
 
-from . import config, db, defaults, manifest
+from . import config, db, defaults, manifest, retention
 from .codecs import video_params_from_variant
 from .models import (Channel, CreateOverlayRelativeRequest, CreateOverlayRequest,
                      IngestRequest, OverlayEvent, UpdateChannelRequest, VariantInfo)
@@ -177,6 +179,18 @@ def _live_edge_pdt(pl: manifest.MediaPlaylist) -> Optional[datetime]:
     return pdt + timedelta(seconds=pl.segments[-1].duration or 0.0)
 
 
+def _output_edge(ch: Channel, origin_edge: Optional[datetime],
+                 target_duration: Optional[int]) -> Optional[datetime]:
+    """Where viewers are: the origin's live edge less the hold-back.
+
+    Overlay status has to be judged here, not at the origin edge. The output is held
+    `buffer x segment` seconds behind, so at the origin edge an overlay reads as over
+    (and, before injection, as "expired") while viewers have yet to see it."""
+    if origin_edge is None:
+        return None
+    return origin_edge - timedelta(seconds=_effective_buffer(ch) * (target_duration or 6))
+
+
 def _overlay_status(overlay: OverlayEvent, edge: Optional[datetime]) -> str:
     """scheduled -> active -> completed, derived from the live edge."""
     injected = store.injected_count(overlay.id)
@@ -218,8 +232,12 @@ log = logging.getLogger("overlay.api")
 async def lifespan(app: FastAPI):
     config.ensure_dirs()
     config.setup_logging()
-    log.info("starting up: buffer=%d segs, workers=%d, verify_tls=%s, data=%s",
-             config.BUFFER_SEGMENTS, config.MAX_TRANSCODE_WORKERS,
+    # Refuse to start on missing configuration, naming what is absent, rather
+    # than failing later inside a driver with an error that does not say why.
+    config.require_settings()
+    log.info("starting up: env=%s public=%s buffer=%d segs, workers=%d, hwaccel=%s, "
+             "verify_tls=%s, data=%s", config.ENV_NAME, config.PUBLIC_BASE_URL,
+             config.BUFFER_SEGMENTS, config.MAX_TRANSCODE_WORKERS, config.HWACCEL,
              config.VERIFY_TLS, config.DATA_DIR)
     db.init()
     store.load_from_db()
@@ -232,15 +250,22 @@ async def lifespan(app: FastAPI):
     # Background pre-warm: transcode overlays across all variants the moment their
     # segments appear at the origin, well ahead of the held-back output edge.
     app.state.prewarm = asyncio.create_task(_prewarm_loop())
+    # Background sweep: transcoded segments are only needed while inside the
+    # output window, and without this they accumulate until the disk fills.
+    app.state.retention = asyncio.create_task(_retention_loop())
     yield
     app.state.prewarm.cancel()
+    app.state.retention.cancel()
     await pool.stop()
     await app.state.http.aclose()
 
 
 app = FastAPI(title="Instream Overlay", lifespan=lifespan)
+# Behind nginx the UI and API share one origin, so the browser makes no
+# cross-origin calls; this list only matters for the Vite dev server and for
+# calling the backend directly. It comes from the TVPS_ENV row (config.py).
 app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
+    CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["*"],
     allow_headers=["*"], expose_headers=["*"],
 )
 
@@ -389,7 +414,8 @@ async def channel_status(channel_id: str):
         "segment_count": len(pl.segments),
         "overlay_count": len(overlays),
         "active_overlays": sum(1 for o in overlays
-                               if _overlay_status(o, edge) == "active"),
+                               if _overlay_status(o, _output_edge(ch, edge, pl.target_duration))
+                               == "active"),
     }
 
 
@@ -494,7 +520,8 @@ async def list_overlays(channel_id: str):
     edge = None
     if ch.variants:
         try:
-            edge = _live_edge_pdt(await _channel_media(channel_id, ch.variants[0].origin_uri))
+            pl = await _channel_media(channel_id, ch.variants[0].origin_uri)
+            edge = _output_edge(ch, _live_edge_pdt(pl), pl.target_duration)
         except Exception:  # noqa: BLE001
             edge = None
     out = []
@@ -899,6 +926,45 @@ async def _prewarm_loop() -> None:
         await asyncio.sleep(config.PREWARM_INTERVAL)
 
 
+async def _retention_loop() -> None:
+    """Sweep aged-out transcoded segments and the bookkeeping that tracks them.
+
+    Run in a worker thread: it walks the segment tree, which on a busy channel
+    is thousands of files, and the event loop is also serving live manifests."""
+    while True:
+        try:
+            await asyncio.to_thread(retention.sweep_segments)
+            pool.prune(config.SEGMENT_RETENTION_SECONDS)
+            _prune_origin_cache()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("retention sweep failed: %s", exc)
+        await asyncio.sleep(config.RETENTION_INTERVAL)
+
+
+def _prune_origin_cache() -> None:
+    """Drop cached origin playlists and their locks once they go unused. The
+    lock map in particular is keyed by URL and would otherwise keep an entry per
+    variant of every channel ever ingested."""
+    now = time.monotonic()
+    stale = [u for u, (ts, _) in _origin_cache.items() if now - ts > 600]
+    for url in stale:
+        _origin_cache.pop(url, None)
+    for url in [u for u in _origin_locks if u not in _origin_cache]:
+        lock = _origin_locks.get(url)
+        if lock is not None and not lock.locked():
+            _origin_locks.pop(url, None)
+
+
+def segment_path(channel_id: str, variant_index: int, overlay_id: str, seq: int) -> str:
+    """Where a player fetches an overlaid segment.
+
+    A path rather than an absolute URL, so the player stays on whichever origin
+    served it the playlist. It carries PUBLIC_BASE_URL's path ("/tvpstudio"
+    behind nginx): a bare "/segment/..." would resolve to the host root, outside
+    the prefix the load balancer routes here, and 404."""
+    return f"{config.PUBLIC_PATH}/segment/{channel_id}/{variant_index}/{overlay_id}/{seq}.ts"
+
+
 @app.get("/manifest/{channel_id}/{session_id}/{variant_index}.m3u8")
 async def serve_child(channel_id: str, session_id: str, variant_index: int):
     ch = store.get_channel(channel_id)
@@ -943,7 +1009,7 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
                                             ov.id if ready else None)
         if decided is not None:
             store.mark_injected(decided, seg.seq)
-            rel = f"/segment/{channel_id}/{variant_index}/{decided}/{seg.seq}.ts"
+            rel = segment_path(channel_id, variant_index, decided, seg.seq)
             return ("overlay", rel, decided)
         _log_skip(channel_id, ov.id, seg.seq, nready, len(ch.variants))
         return ("origin", seg.uri, None)
@@ -1022,5 +1088,50 @@ async def debug_channel(channel_id: str, variant_index: int = 0):
 
 
 @app.get("/api/health")
-async def health():
-    return {"ok": True, "channels": len(store.list_channels())}
+async def health(response: Response):
+    """What is actually working, not merely that the process is up.
+
+    Each dependency is reported separately and the ones that stop overlays from
+    being delivered mark the service degraded, so monitoring sees trouble
+    coming — a full disk or a missing ffmpeg is invisible until a transcode
+    fails, by which point viewers have already seen it. Degraded answers 503 so
+    a load balancer or an alert can act on the status code alone."""
+    checks: dict[str, dict] = {}
+
+    db_ok, db_detail = await asyncio.to_thread(db.ping)
+    checks["database"] = {
+        "ok": db_ok or not config.DB_ENABLED,
+        "required": config.DB_ENABLED,
+        "detail": db_detail,
+    }
+
+    for binary, attr in (("ffmpeg", "FFMPEG"), ("ffprobe", "FFPROBE")):
+        found = shutil.which(getattr(config, attr))
+        checks[binary] = {
+            "ok": bool(found),
+            "required": True,
+            "detail": found or f"{getattr(config, attr)} not found on PATH",
+        }
+
+    free_mb = retention.disk_free_mb()
+    checks["disk"] = {
+        "ok": free_mb is None or free_mb >= config.MIN_FREE_DISK_MB,
+        "required": True,
+        "detail": ("unknown" if free_mb is None
+                   else f"{free_mb:.0f} MB free (floor {config.MIN_FREE_DISK_MB} MB)"),
+    }
+
+    degraded = sorted(k for k, c in checks.items() if c["required"] and not c["ok"])
+    if degraded:
+        response.status_code = 503
+        log.warning("health degraded: %s", ", ".join(degraded))
+
+    return {
+        "ok": not degraded,
+        "degraded": degraded,
+        "checks": checks,
+        "channels": len(store.list_channels()),
+        "transcodes_tracked": pool.tracked(),
+        "env": config.ENV_NAME,
+        "public_base_url": config.PUBLIC_BASE_URL,
+    }

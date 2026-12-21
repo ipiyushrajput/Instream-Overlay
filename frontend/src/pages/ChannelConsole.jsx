@@ -1,11 +1,17 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
-import { api, API_BASE } from "../api.js";
+import { api, wsUrl } from "../api.js";
 import Player from "../Player.jsx";
 import OverlayControls from "../OverlayControls.jsx";
 import ApiExplorer from "../ApiExplorer.jsx";
 import Timeline from "../Timeline.jsx";
-import { PageBody } from "../PageHeader.jsx";
+import { PageBody, PageHeader } from "../components/layout/PageHeader";
+import { Card, CardHeader, CopyButton, EmptyState, LiveChip, MetricTile, Spinner } from "../components/ui";
+import { IconClose } from "../components/ui/icons";
+
+// scheduled → blue (orienting), active → clean (on air), finished → neutral,
+// expired without delivering a segment → pink (it never reached viewers).
+const STATUS_CHIP = { scheduled: "chip-blue", active: "chip-clean", completed: "chip-neutral", expired: "chip-pink" };
 
 export default function ChannelConsole() {
   const { id } = useParams();
@@ -14,34 +20,10 @@ export default function ChannelConsole() {
   const [status, setStatus] = useState(null);
   const [overlays, setOverlays] = useState([]);
   const [playheadPdt, setPlayheadPdt] = useState(null);
-  const [copied, setCopied] = useState(false);
   const [log, setLog] = useState([]);
   const wsRef = useRef(null);
 
   const outputUrl = api.masterUrl(id);
-
-  async function copyUrl() {
-    let ok = false;
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(outputUrl);
-        ok = true;
-      }
-    } catch { /* fall through to legacy path */ }
-    if (!ok) {
-      // Fallback for non-secure contexts / older browsers.
-      const ta = document.createElement("textarea");
-      ta.value = outputUrl;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.focus(); ta.select();
-      try { ok = document.execCommand("copy"); } catch { ok = false; }
-      document.body.removeChild(ta);
-    }
-    setCopied(ok);
-    setTimeout(() => setCopied(false), 1500);
-  }
 
   function pushLog(line) {
     setLog((l) => [`${new Date().toLocaleTimeString()}  ${line}`, ...l].slice(0, 150));
@@ -63,7 +45,7 @@ export default function ChannelConsole() {
   }, [id]);
 
   useEffect(() => {
-    const ws = new WebSocket(API_BASE.replace(/^http/, "ws") + "/ws");
+    const ws = new WebSocket(wsUrl("/ws"));
     wsRef.current = ws;
     ws.onmessage = (ev) => {
       try {
@@ -91,86 +73,114 @@ export default function ChannelConsole() {
     nav("/");
   }
 
-  if (!channel) return <div className="card">Loading…</div>;
+  if (!channel) {
+    return <div className="flex justify-center py-16"><Spinner label="Loading channel" /></div>;
+  }
   const stopped = channel.status === "stopped";
   const liveOn = !stopped && !!status?.live_edge_pdt;
 
   return (
     <div>
-      <div className="console-head">
-        <div style={{ minWidth: 0 }}>
-          <h2 className="page-title">{channel.name}</h2>
-          <div className="ch-url">{channel.master_url}</div>
-        </div>
-        <div className="head-actions">
-          <span className={`live-pill ${liveOn ? "on" : ""}`}>
-            <span className="dot" />{stopped ? "STOPPED" : (liveOn ? "LIVE" : "idle")}</span>
+      <PageHeader
+        title={channel.name}
+        subtitle={<span className="font-mono text-micro" title={channel.master_url}>{channel.master_url}</span>}
+        onBack={() => nav("/channels")}
+        backLabel="Channels"
+        status={<LiveChip label={stopped ? "Stopped" : (liveOn ? "Live" : "Idle")} live={liveOn} />}
+        actions={<>
           {stopped
-            ? <button className="success" onClick={start}>Start ingestion</button>
-            : <button className="ghost" onClick={stop}>Stop ingestion</button>}
-          <button className="danger" onClick={del}>Delete</button>
-        </div>
-      </div>
-
-      <PageBody>
-      {/* Dual preview: input origin (left) vs our overlaid output (right) */}
-      <div className="dual">
-        <div className="card">
-          <div className="card-head"><h3>Input (origin)</h3></div>
-          <Player src={channel.master_url} />
-          <div className="url-line"><code>{channel.master_url}</code></div>
-        </div>
-        <div className="card">
-          <div className="card-head"><h3>Output (overlaid)</h3>
-            <a className="hint" href={outputUrl} target="_blank" rel="noreferrer">open ↗</a></div>
-          <Player src={outputUrl} onError={() => {}} onClock={setPlayheadPdt} />
-          <div className="url-line"><code>{outputUrl}</code>
-            <button className="ghost small" onClick={copyUrl}>{copied ? "Copied ✓" : "Copy"}</button></div>
-        </div>
-      </div>
-
-      <Timeline
-        playheadPdt={playheadPdt}
-        liveEdgePdt={status?.live_edge_pdt}
-        bufferSeconds={(status?.buffer_segments || 0) * (status?.target_duration || 6)}
-        overlays={overlays}
+            ? <button className="btn-primary btn-sm" onClick={start}>Start ingestion</button>
+            : <button className="btn-ghost btn-sm" onClick={stop}>Stop ingestion</button>}
+          <button className="btn-ghost btn-sm text-pink-600" onClick={del}>Delete</button>
+        </>}
       />
 
-      {status && (
-        <div className="stats">
-          <div className="stat"><div className="k">Live edge</div><div className="v">{fmt(status.live_edge_pdt)}</div></div>
-          <div className="stat"><div className="k">Buffer</div><div className="v">{status.buffer_segments} seg</div></div>
-          <div className="stat"><div className="k">Min lead</div><div className="v">{status.min_lead_seconds}s</div></div>
-          <div className="stat"><div className="k">Window</div><div className="v">{status.segment_count} seg</div></div>
-          <div className="stat"><div className="k">Active</div><div className="v">{status.active_overlays}</div></div>
+      <PageBody>
+        {/* Dual preview: input origin (left) vs our overlaid output (right) */}
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card>
+            <CardHeader title="Input" subtitle="The origin, untouched" />
+            <div className="space-y-3 px-5 pb-4">
+              <Player src={channel.master_url} />
+              <p className="evidence truncate" title={channel.master_url}>{channel.master_url}</p>
+            </div>
+          </Card>
+          <Card>
+            <CardHeader title="Output" subtitle="Overlays burned in"
+                        actions={<a className="btn-quiet" href={outputUrl} target="_blank" rel="noreferrer">Open ↗</a>} />
+            <div className="space-y-3 px-5 pb-4">
+              <Player src={outputUrl} onError={() => {}} onClock={setPlayheadPdt} />
+              <div className="flex items-center gap-2">
+                <p className="evidence min-w-0 flex-1 truncate" title={outputUrl}>{outputUrl}</p>
+                <CopyButton text={outputUrl} />
+              </div>
+            </div>
+          </Card>
         </div>
-      )}
 
-      <div className="grid">
-        <div className="left">
-          <div className="card">
-            <h3>Scheduled overlays</h3>
-            {overlays.length === 0 && <p className="hint">None yet — add one on the right →</p>}
-            <ul className="overlays">
-              {overlays.map((o) => (
-                <li key={o.id}>
-                  <span className={`chip ${o.status}`}>{o.status}</span>
-                  <span className="ov-type">{o.overlay_type.replace("_", " ")}</span>
-                  <span className="ov-times">{fmt(o.start_pdt)} → {fmt(o.end_pdt)}</span>
-                  {o.injected_count > 0 && <span className="ov-inj">{o.injected_count} seg</span>}
-                  <button className="del" onClick={async () => { await api.deleteOverlay(o.id); refreshOverlays(); }}>✕</button>
-                </li>
-              ))}
-            </ul>
+        <Timeline
+          playheadPdt={playheadPdt}
+          liveEdgePdt={status?.live_edge_pdt}
+          bufferSeconds={(status?.buffer_segments || 0) * (status?.target_duration || 6)}
+          overlays={overlays}
+        />
+
+        {status && (
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+            <MetricTile label="Live edge" value={fmt(status.live_edge_pdt)} />
+            <MetricTile label="Buffer" value={status.buffer_segments} suffix="seg" />
+            <MetricTile label="Min lead" value={status.min_lead_seconds} suffix="s" />
+            <MetricTile label="Window" value={status.segment_count} suffix="seg" />
+            <MetricTile label="Active overlays" value={status.active_overlays}
+                        tone={status.active_overlays ? "clean" : "default"} />
           </div>
-          <ApiExplorer mode="channel" channelId={id} />
+        )}
+
+        <div className="grid gap-4 xl:grid-cols-[3fr_2fr]">
+          <div className="min-w-0 space-y-4">
+            <Card>
+              <CardHeader title="Scheduled overlays"
+                          subtitle={`${overlays.length} on this channel`} />
+              {overlays.length === 0 ? (
+                <><div className="card-divider" />
+                  <EmptyState title="None yet" detail="Add one with the panel on the right." /></>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="table">
+                    <thead><tr><th>Status</th><th>Type</th><th>Window</th><th>Delivered</th><th /></tr></thead>
+                    <tbody>
+                      {overlays.map((o) => (
+                        <tr key={o.id}>
+                          <td><span className={STATUS_CHIP[o.status] || "chip-neutral"}>{o.status}</span></td>
+                          <td className="font-semibold capitalize">{o.overlay_type.replace("_", " ")}</td>
+                          <td className="mono whitespace-nowrap text-ink-muted">{fmt(o.start_pdt)} → {fmt(o.end_pdt)}</td>
+                          <td className="mono text-ink-muted">{o.injected_count > 0 ? `${o.injected_count} seg` : "—"}</td>
+                          <td className="text-right">
+                            <button className="btn-quiet text-pink-600 hover:bg-pink-50" aria-label="Delete overlay"
+                                    onClick={async () => { await api.deleteOverlay(o.id); refreshOverlays(); }}>
+                              <IconClose size={14} />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </Card>
+            <ApiExplorer mode="channel" channelId={id} />
+          </div>
+          <div className="min-w-0 space-y-4">
+            <OverlayControls channelId={id} minLead={status?.min_lead_seconds || 24}
+                             onChange={refreshOverlays} onLog={pushLog} />
+            <Card>
+              <CardHeader title="Activity" subtitle="Transcode and overlay events from the WebSocket" />
+              <div className="px-5 pb-4">
+                <pre className="evidence manifest-pane max-h-[320px] whitespace-pre-wrap">{log.join("\n") || "—"}</pre>
+              </div>
+            </Card>
+          </div>
         </div>
-        <div className="right">
-          <OverlayControls channelId={id} minLead={status?.min_lead_seconds || 24}
-                           onChange={refreshOverlays} onLog={pushLog} />
-          <div className="card log"><h3>Activity</h3><pre>{log.join("\n") || "—"}</pre></div>
-        </div>
-      </div>
       </PageBody>
     </div>
   );

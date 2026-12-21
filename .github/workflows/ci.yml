@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      # The migrations run against the engine production uses; the unit tests do not
+      # need it (DB_ENABLED=0).
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pci-root"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Test
+        working-directory: backend
+        env:
+          DB_ENABLED: "0"
+        run: pytest -q
+
+      - name: Migrate a fresh database, then again (idempotent)
+        working-directory: backend
+        env:
+          DB_ENABLED: "1"
+          DB_HOST: 127.0.0.1
+          DB_USER: root
+          DB_PASS: ci-root
+          DB_NAME: tvpstudio_ci
+        run: |
+          python -m app.migrate
+          python -m app.migrate
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Type check and build for /tvpstudio/
+        working-directory: frontend
+        env:
+          VITE_BASE_PATH: /tvpstudio/
+        run: |
+          npm run build
+          grep -q 'src="/tvpstudio/assets/' dist/index.html
+
+  deploy-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax
+        run: for f in deploy/*.sh .githooks/*; do bash -n "$f"; done
+      - name: nginx accepts the rendered configuration
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx
+          mkdir -p /tmp/ng
+          sed -e 's|${TVPS_BASE_PATH}|/tvpstudio|g' -e 's|${TVPS_BACKEND}|127.0.0.1:8030|g' \
+              -e 's|${TVPS_WEBROOT}|/tmp/ng/www|g' \
+              frontend/nginx/tvpstudio-locations.conf.template > /tmp/ng/tvpstudio.conf
+          sed 's|include /etc/nginx/snippets/tvpstudio.conf;|include /tmp/ng/tvpstudio.conf;|' \
+              deploy/tvpstudio-frontend.nginx.conf > /tmp/ng/site.conf
+          printf 'events {}\nhttp {\n  include /etc/nginx/mime.types;\n  include /tmp/ng/site.conf;\n}\n' > /tmp/ng/nginx.conf
+          sudo nginx -t -c /tmp/ng/nginx.conf

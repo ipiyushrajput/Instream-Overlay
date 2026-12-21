@@ -1,6 +1,26 @@
-// Backend base URL. Override at build/run time with VITE_API_BASE.
-export const API_BASE =
-  import.meta.env.VITE_API_BASE || "http://107.109.131.68:8000";
+// The path the app is served under (/tvpstudio by default, from VITE_BASE_PATH), without
+// the trailing slash. The API, WebSocket and HLS playback all live below it on the SAME
+// origin that served this page — nginx in production, the Vite proxy in development — so
+// nothing here names a host. Same pattern as Rebuffer-Analyzer's api/client.ts.
+const BASE_PATH = import.meta.env.BASE_URL.replace(/\/$/, "");
+
+// Set VITE_API_BASE (e.g. http://<ip>:8030, no prefix) only to call a backend directly,
+// bypassing nginx and the Vite proxy.
+export const API_BASE = (import.meta.env.VITE_API_BASE || BASE_PATH).replace(/\/$/, "");
+
+/** An absolute URL on this page's origin, for links a user copies into another player. */
+export function absoluteUrl(path) {
+  return new URL(path, window.location.href).toString();
+}
+
+/** The WebSocket for `path` ("/ws"), on whatever origin the API is reached through. */
+export function wsUrl(path) {
+  const configured = import.meta.env.VITE_WS_BASE;
+  if (configured) return `${configured.replace(/\/$/, "")}${path}`;
+  const httpUrl = new URL(`${API_BASE}${path}`, window.location.href);
+  httpUrl.protocol = httpUrl.protocol === "https:" ? "wss:" : "ws:";
+  return httpUrl.toString();
+}
 
 async function req(method, path, body) {
   const res = await fetch(`${API_BASE}${path}`, {
@@ -45,6 +65,8 @@ export const api = {
   },
 
   health: () => req("GET", "/api/health"),
-  masterUrl: (id) => `${API_BASE}/hls/${id}/master.m3u8`,
+  healthUrl: `${API_BASE}/api/health`,
+  // Absolute, because it is shown to be copied into VLC, ffplay or another player.
+  masterUrl: (id) => absoluteUrl(`${API_BASE}/hls/${id}/master.m3u8`),
   raw: req,
 };
