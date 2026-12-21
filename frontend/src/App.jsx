@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Routes, Route, Navigate } from "react-router-dom";
+import { Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { Sidebar, useRailCollapsed } from "./components/layout/Sidebar";
 import { api } from "./api.js";
 import Register from "./pages/Register.jsx";
@@ -8,6 +8,7 @@ import ApiPage from "./pages/ApiPage.jsx";
 import Insights from "./pages/Insights.jsx";
 import ChannelConsole from "./pages/ChannelConsole.jsx";
 import Library from "./pages/Library.jsx";
+import Report from "./pages/Report.jsx";
 
 // What the rail's health chip says about each degraded dependency.
 const DEGRADED = {
@@ -59,6 +60,10 @@ function useRailHealth() {
 export default function App() {
   const [collapsed, setCollapsed] = useRailCollapsed();
   const health = useRailHealth();
+  // The printable report stands alone: no rail, nothing but the page.
+  if (/^\/channel\/[^/]+\/report\/?$/.test(useLocation().pathname)) {
+    return <Routes><Route path="/channel/:id/report" element={<Report />} /></Routes>;
+  }
 
   return (
     <div className="min-h-full">

@@ -86,6 +86,12 @@ export const api = {
   ruleOccurrences: (ruleId) => req("GET", `/api/rules/${ruleId}/occurrences`),
   adBreaks: (id, hours = 24) => req("GET", `/api/channels/${id}/ad-breaks?hours=${hours}`),
 
+  // tracking
+  dashboard: (id, hours = 24) => req("GET", `/api/channels/${id}/dashboard?hours=${hours}`),
+  alerts: (id, hours = 24) => req("GET", `/api/channels/${id}/alerts?hours=${hours}`),
+  asRunCsvUrl: (id, hours = 24) => `${API_BASE}/api/channels/${id}/as-run.csv?hours=${hours}`,
+  proofUrl: (overlayId) => `${API_BASE}/api/overlays/${overlayId}/proof.jpg`,
+
   // overlay library
   overlayTypes: () => req("GET", "/api/overlay-types"),
   listAssets: (type) => req("GET", type ? `/api/assets?overlay_type=${encodeURIComponent(type)}` : "/api/assets"),

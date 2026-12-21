@@ -86,6 +86,14 @@ def test_on_air_overlay_ends_at_break_and_replays_in_full():
     assert run([o, r], [brk(20, 50)], ctx(edge=12, earliest=22), injected={"a": 3}) == []
 
 
+def test_a_replay_cut_short_is_not_replayed_again():
+    r = ov("r", 0, 30, replay_of="orig")
+    changes = run([r], [brk(20, 40)], ctx(edge=10, earliest=20), injected={"r": 1})
+    assert r.end_pdt == s(20)
+    assert [a for a, _ in changes] == ["updated"]          # no new replay
+    assert "not replayed again" in r.history[-1]["reason"]
+
+
 def test_replay_waits_for_open_break_cue_in():
     o = ov("a", 0, 30)
     b = brk(20)

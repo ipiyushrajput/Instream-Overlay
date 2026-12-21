@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import (Boolean, Column, DateTime, Float, Integer, MetaData, String, Table, Text,
                         create_engine, delete, func, insert, select, text, update)
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.engine import Engine
 
 from . import config
@@ -100,6 +101,29 @@ ad_breaks = Table(
     Column("planned_duration", Float, nullable=True),
     Column("closed_by", String(64), nullable=True),
     Column("created_at", DateTime, server_default=func.now()),
+)
+
+# Per-overlay delivery tracking (as-run, impressions, skips); see tracking.py.
+# The payload can hold thousands of viewer ids, hence LONGTEXT on MySQL.
+_LONG = Text().with_variant(LONGTEXT(), "mysql")
+tracking = Table(
+    "overlay_tracking", metadata,
+    Column("overlay_id", String(64), primary_key=True),
+    Column("channel_id", String(64), index=True),
+    Column("aired_at", DateTime, nullable=True, index=True),
+    Column("data", _LONG),
+    Column("updated_at", DateTime, server_default=func.now(), onupdate=func.now()),
+)
+
+alerts = Table(
+    "alerts", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("channel_id", String(64), index=True),
+    Column("at", DateTime, index=True),
+    Column("kind", String(32)),
+    Column("severity", String(16)),
+    Column("overlay_id", String(64), nullable=True),
+    Column("message", Text),
 )
 
 _engine: Optional[Engine] = None
@@ -453,4 +477,81 @@ def load_ad_breaks(channel_id: str, since=None, limit: int = 500) -> list[dict]:
         return out
     except Exception as exc:  # noqa: BLE001
         log.warning("load_ad_breaks failed: %s", exc)
+        return []
+
+
+# --- delivery tracking --------------------------------------------------------------
+
+def upsert_tracking(row: dict) -> None:
+    if _engine is None:
+        return
+    aired = row.get("aired_from")
+    values = {"channel_id": row.get("channel_id") or "", "data": json.dumps(row),
+              "aired_at": _naive(datetime.fromisoformat(aired)) if aired else None}
+    try:
+        with _engine.begin() as conn:
+            oid = row["overlay_id"]
+            if conn.execute(select(tracking.c.overlay_id).where(tracking.c.overlay_id == oid)).first():
+                conn.execute(update(tracking).where(tracking.c.overlay_id == oid).values(**values))
+            else:
+                conn.execute(insert(tracking).values(overlay_id=oid, **values))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("upsert_tracking failed: %s", exc)
+
+
+def load_tracking(channel_id, since) -> list[dict]:
+    """Records for a channel (or all channels) that aired since ``since``, plus
+    any that have not aired (skips only)."""
+    if _engine is None:
+        return []
+    try:
+        q = select(tracking.c.data).where(
+            (tracking.c.aired_at >= _naive(since)) | (tracking.c.aired_at.is_(None)))
+        if channel_id:
+            q = q.where(tracking.c.channel_id == channel_id)
+        with _engine.connect() as conn:
+            rows = conn.execute(q).fetchall()
+        return [json.loads(r[0]) for r in rows if r[0]]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("load_tracking failed: %s", exc)
+        return []
+
+
+def delete_tracking(channel_id: str) -> None:
+    if _engine is None:
+        return
+    try:
+        with _engine.begin() as conn:
+            conn.execute(delete(tracking).where(tracking.c.channel_id == channel_id))
+            conn.execute(delete(alerts).where(alerts.c.channel_id == channel_id))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("delete_tracking failed: %s", exc)
+
+
+def add_alert(a: dict) -> None:
+    if _engine is None:
+        return
+    try:
+        with _engine.begin() as conn:
+            conn.execute(insert(alerts).values(
+                channel_id=a["channel_id"], at=_naive(datetime.fromisoformat(a["at"])),
+                kind=a["kind"][:32], severity=a["severity"][:16],
+                overlay_id=a.get("overlay_id"), message=a["message"]))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("add_alert failed: %s", exc)
+
+
+def load_alerts(channel_id: str, since, limit: int = 200) -> list[dict]:
+    if _engine is None:
+        return []
+    try:
+        q = (select(alerts).where(alerts.c.channel_id == channel_id)
+             .where(alerts.c.at >= _naive(since)).order_by(alerts.c.at.desc()).limit(limit))
+        with _engine.connect() as conn:
+            rows = conn.execute(q).mappings().fetchall()
+        return [{"at": r["at"].replace(tzinfo=timezone.utc).isoformat(), "channel_id": r["channel_id"],
+                 "kind": r["kind"], "severity": r["severity"], "overlay_id": r["overlay_id"],
+                 "message": r["message"]} for r in rows]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("load_alerts failed: %s", exc)
         return []

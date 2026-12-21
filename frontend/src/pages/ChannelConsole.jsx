@@ -10,6 +10,7 @@ import { Card, CardHeader, CopyButton, EmptyState, LiveChip, MetricTile, Spinner
 import { IconClose, IconEdit } from "../components/ui/icons";
 import EditOverlay from "../EditOverlay.jsx";
 import Automation from "../Automation.jsx";
+import Dashboard from "../Dashboard.jsx";
 import { humanize } from "../lib/format.js";
 
 // scheduled → blue (orienting), active → clean (on air), finished → neutral,
@@ -77,6 +78,7 @@ export default function ChannelConsole() {
           pushLog(`${m.overlay?.overlay_type} dropped${h ? `: ${humanize(h.reason)}` : ""}`);
           refreshOverlays();
         }
+        else if (m.type === "alert") pushLog(`alert: ${humanize(m.alert.message)}`);
         else if (m.type === "ad_break") {
           const b = m.ad_break;
           pushLog(b.end ? `ad break ${fmt(b.start)} → ${fmt(b.end)} (${b.source})` : `ad break started ${fmt(b.start)} (${b.source})`);
@@ -123,8 +125,10 @@ export default function ChannelConsole() {
       />
 
       <PageBody>
-        <Tabs tabs={[{ id: "live", label: "Live" }, { id: "automation", label: "Automation & ad breaks" }]}
+        <Tabs tabs={[{ id: "live", label: "Live" }, { id: "automation", label: "Automation & ad breaks" },
+                     { id: "dashboard", label: "Tracking" }]}
               value={tab} onChange={setTab} />
+        {tab === "dashboard" && <Dashboard channel={channel} onChannel={setChannel} />}
         {tab === "automation" && (
           <Automation channel={channel} onChannel={setChannel} breaks={breaks} onLog={pushLog} />
         )}

@@ -29,6 +29,7 @@ from .models import (Channel, CreateOverlayRelativeRequest, CreateOverlayRequest
                      UpdateChannelRequest, UpdateOverlayRequest, VariantInfo)
 from .store import new_id, store
 from .timeline import VariantTimeline
+from .tracking import capture_proof, proof_path, sweep_proof, tracking
 from .transcode import variant_video_params
 from .worker import Job, JobStatus, pool
 
@@ -267,10 +268,12 @@ async def lifespan(app: FastAPI):
     db.init()
     store.load_from_db()
     library.load()
+    tracking.load()
+    tracking.notify = _notify_alert
     app.state.http = httpx.AsyncClient(timeout=config.ORIGIN_TIMEOUT,
                                        follow_redirects=True,
                                        verify=config.VERIFY_TLS)
-    pool.set_status_callback(_broadcast)
+    pool.set_status_callback(_on_segment_status)
     pool.start()
     # Background pre-warm: transcode overlays across all variants the moment their
     # segments appear at the origin, well ahead of the held-back output edge.
@@ -282,6 +285,7 @@ async def lifespan(app: FastAPI):
     app.state.prewarm.cancel()
     app.state.retention.cancel()
     await pool.stop()
+    tracking.flush(force=True)
     await app.state.http.aclose()
 
 
@@ -322,6 +326,33 @@ async def ws_endpoint(ws: WebSocket):
         pass
     finally:
         _ws_clients.discard(ws)
+
+
+async def _on_segment_status(message: dict) -> None:
+    await _broadcast(message)
+    if message.get("status") == "failed":
+        cid, comp = message.get("channel_id"), message.get("overlay_id")
+        await tracking.alert(cid, "transcode_failed", "error",
+                             f"Transcoding failed for segment {message.get('seq')} "
+                             f"(variant {message.get('variant_index')}): {message.get('error') or 'unknown error'}",
+                             overlay_id=(store.comp_members(comp) or (comp,))[0],
+                             key=f"{cid}:transcode_failed:{comp}")
+
+
+async def _notify_alert(channel_id: str, alert: dict) -> None:
+    """Show an alert in open consoles and POST it to the channel's webhook."""
+    await _broadcast({"type": "alert", "channel_id": channel_id, "alert": alert})
+    ch = store.get_channel(channel_id)
+    url = ch.alert_webhook_url if ch else None
+    if not url:
+        return
+    async def post():
+        try:
+            await app.state.http.post(url, json={"source": "tvpstudio", "channel": ch.name, **alert},
+                                      timeout=5.0)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("alert webhook failed ch=%s: %s", channel_id, exc)
+    asyncio.create_task(post())
 
 
 # --- helpers ---------------------------------------------------------------
@@ -404,6 +435,11 @@ async def update_channel(channel_id: str, req: UpdateChannelRequest):
         ch.protect_ad_breaks = req.protect_ad_breaks
     if req.ad_guard_seconds is not None:
         ch.ad_guard_seconds = float(req.ad_guard_seconds)
+    if req.alert_webhook_url is not None:
+        url = req.alert_webhook_url.strip()
+        if url and not re.match(r"^https?://", url):
+            raise HTTPException(422, "the webhook must be an http(s) URL")
+        ch.alert_webhook_url = url or None
     if req.master_url is not None and req.master_url != ch.master_url:
         # Re-probe the variants from the new origin and reset timelines.
         try:
@@ -1090,6 +1126,202 @@ async def list_ad_breaks(channel_id: str, hours: float = 24.0):
     return sorted(live.values(), key=lambda b: b["start"], reverse=True)
 
 
+# --- tracking dashboard -------------------------------------------------------
+
+def _outcome(o: Optional[OverlayEvent], rec: Optional[dict], status: str) -> str:
+    """aired | partial | not_aired | dropped | scheduled | on_air."""
+    if o is not None and o.outcome == "dropped":
+        return "dropped"
+    aired = len((rec or {}).get("aired") or {})
+    if status == "scheduled":
+        return "scheduled"
+    if status == "active":
+        return "on_air"
+    if aired == 0:
+        return "not_aired"
+    if (rec or {}).get("skipped") or (rec or {}).get("cut_short"):
+        return "partial"
+    return "aired"
+
+
+def _as_run(ch: Channel, since: datetime, edge: Optional[datetime]) -> list[dict]:
+    recs = tracking.records_since(ch.id, since)
+    rules = {r.id: r.name for r in store.rules_for_channel(ch.id)}
+    rows = []
+    seen = set()
+    overlays = [o for o in store.overlays_for_channel(ch.id)
+                if o.end_pdt >= since or o.id in recs]
+    for o in overlays:
+        seen.add(o.id)
+        rec = recs.get(o.id)
+        status = _overlay_status(o, edge)
+        notes = [h for h in o.history if h.get("event") not in ("scheduled", "edited")]
+        sched_start = o.requested_start or o.start_pdt
+        sched_end = sched_start + timedelta(seconds=o.requested_seconds) if o.requested_seconds \
+            else sched_start + (o.end_pdt - o.start_pdt)
+        asset = library.get(o.asset_id) if o.asset_id else None
+        rows.append(_as_run_row(o.id, o.overlay_type.value, rec, _outcome(o, rec, status), {
+            "image_filename": o.image_filename, "asset_name": asset["name"] if asset else None,
+            "rule_id": o.rule_id, "rule_name": rules.get(o.rule_id) if o.rule_id else None,
+            "replay_of": o.replay_of, "scheduled_start": sched_start.isoformat(),
+            "scheduled_end": sched_end.isoformat(), "start_pdt": o.start_pdt.isoformat(),
+            "end_pdt": o.end_pdt.isoformat(), "note": notes[-1] if notes else None,
+        }))
+    for oid, rec in recs.items():   # overlays deleted since they aired
+        if oid not in seen and rec.get("aired"):
+            rows.append(_as_run_row(oid, rec.get("overlay_type") or "", rec,
+                                    "partial" if rec.get("skipped") else "aired",
+                                    {"deleted": True}))
+    rows.sort(key=lambda r: r.get("aired_from") or r.get("start_pdt") or "", reverse=True)
+    return rows
+
+
+def _as_run_row(oid: str, typ: str, rec: Optional[dict], outcome: str, extra: dict) -> dict:
+    rec = rec or {}
+    aired = rec.get("aired") or {}
+    return {
+        "overlay_id": oid, "overlay_type": typ, "outcome": outcome,
+        "aired_from": rec.get("aired_from"), "aired_to": rec.get("aired_to"),
+        "on_air_seconds": round(sum((v[1] or 0) for v in aired.values()), 2),
+        "segments_aired": len(aired), "segments_skipped": len(rec.get("skipped") or []),
+        "requests": rec.get("requests") or 0, "viewers": len(rec.get("sessions") or []),
+        "proof": bool(rec.get("proof")) and proof_path(oid).exists(),
+        **extra,
+    }
+
+
+async def _output_edge_now(ch: Channel) -> Optional[datetime]:
+    if not ch.variants:
+        return None
+    try:
+        pl = await _channel_media(ch.id, ch.variants[0].origin_uri)
+        return _output_edge(ch, _live_edge_pdt(pl), pl.target_duration)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@app.get("/api/channels/{channel_id}/dashboard")
+async def channel_dashboard(channel_id: str, hours: float = 24.0):
+    """Everything the tracking dashboard shows for one channel over the last
+    ``hours``: headline numbers, hourly series, per-type breakdown, the as-run log
+    and alerts."""
+    ch = store.get_channel(channel_id)
+    if not ch:
+        raise HTTPException(404, "channel not found")
+    hours = max(0.25, min(hours, 24 * 31))
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(hours=hours)
+    edge = await _output_edge_now(ch)
+    tracking.flush(force=True)
+    rows = _as_run(ch, since, edge)
+    recs = tracking.records_since(channel_id, since)
+
+    count = lambda k: sum(1 for r in rows if r["outcome"] == k)  # noqa: E731
+    viewers = set()
+    for rec in recs.values():
+        viewers.update(rec.get("sessions") or [])
+    seg_aired = sum(r["segments_aired"] for r in rows)
+    seg_skipped = sum(r["segments_skipped"] for r in rows)
+    breaks = db.load_ad_breaks(channel_id, since=since) or [b.to_dict() for b in _tracker(channel_id).breaks]
+    delayed = sum(1 for o in store.overlays_for_channel(channel_id)
+                  if o.end_pdt >= since and any(h.get("event") == "delayed" for h in o.history))
+
+    # Hourly (or daily, over two days) buckets of airings and segment requests.
+    step = timedelta(hours=1) if hours <= 48 else timedelta(days=1)
+    fmt = "%Y-%m-%dT%H" if hours <= 48 else "%Y-%m-%d"
+    start = since.replace(minute=0, second=0, microsecond=0)
+    if step.days:
+        start = start.replace(hour=0)
+    buckets = {}
+    t = start
+    while t <= now:
+        buckets[t.strftime(fmt)] = {"t": t.isoformat(), "aired": 0, "requests": 0, "on_air_seconds": 0.0}
+        t += step
+    for r in rows:
+        if r["aired_from"] and r["outcome"] in ("aired", "partial", "on_air"):
+            k = datetime.fromisoformat(r["aired_from"]).astimezone(timezone.utc).strftime(fmt)
+            if k in buckets:
+                buckets[k]["aired"] += 1
+                buckets[k]["on_air_seconds"] += r["on_air_seconds"]
+    for rec in recs.values():
+        for hk, n in (rec.get("hourly") or {}).items():
+            k = hk if step.days == 0 else hk[:10]
+            if k in buckets:
+                buckets[k]["requests"] += n
+
+    by_type: dict = {}
+    for r in rows:
+        if r["outcome"] in ("aired", "partial", "on_air"):
+            d = by_type.setdefault(r["overlay_type"], {"aired": 0, "on_air_seconds": 0.0,
+                                                       "impressions": 0, "requests": 0})
+            d["aired"] += 1
+            d["on_air_seconds"] += r["on_air_seconds"]
+            d["impressions"] += r["viewers"]
+            d["requests"] += r["requests"]
+
+    return {
+        "channel_id": channel_id, "name": ch.name, "hours": hours,
+        "since": since.isoformat(), "now": now.isoformat(),
+        "totals": {
+            "aired": count("aired") + count("partial"), "partial": count("partial"),
+            "not_aired": count("not_aired"), "dropped": count("dropped"),
+            "scheduled": count("scheduled"), "on_air": count("on_air"),
+            "on_air_seconds": round(sum(r["on_air_seconds"] for r in rows), 1),
+            "impressions": sum(r["viewers"] for r in rows), "unique_viewers": len(viewers),
+            "segment_requests": sum(r["requests"] for r in rows),
+            "segments_aired": seg_aired, "segments_skipped": seg_skipped,
+            "delivery_rate": round(seg_aired / (seg_aired + seg_skipped), 4) if seg_aired + seg_skipped else None,
+            "delayed_by_ads": delayed, "ad_breaks": len(breaks),
+            "ad_seconds": round(sum(b.get("duration") or 0 for b in breaks), 1),
+        },
+        "series": list(buckets.values()),
+        "by_type": by_type,
+        "as_run": rows,
+        "alerts": tracking.alerts(channel_id, since),
+    }
+
+
+@app.get("/api/channels/{channel_id}/as-run.csv")
+async def as_run_csv(channel_id: str, hours: float = 24.0):
+    import csv
+    import io
+    ch = store.get_channel(channel_id)
+    if not ch:
+        raise HTTPException(404, "channel not found")
+    since = datetime.now(timezone.utc) - timedelta(hours=max(0.25, min(hours, 24 * 31)))
+    tracking.flush(force=True)
+    rows = _as_run(ch, since, await _output_edge_now(ch))
+    cols = ["overlay_id", "overlay_type", "asset_name", "rule_name", "outcome", "scheduled_start",
+            "scheduled_end", "aired_from", "aired_to", "on_air_seconds", "segments_aired",
+            "segments_skipped", "viewers", "requests", "replay_of", "note"]
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(cols)
+    for r in rows:
+        note = r.get("note")
+        w.writerow([(f"{note.get('event')}: {note.get('reason')}" if note else "") if c == "note"
+                    else (r.get(c) if r.get(c) is not None else "") for c in cols])
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", ch.name).strip("-") or "channel"
+    return Response(buf.getvalue(), media_type="text/csv", headers={
+        "Content-Disposition": f'attachment; filename="as-run-{name}-{datetime.now(timezone.utc):%Y%m%d-%H%M}.csv"'})
+
+
+@app.get("/api/overlays/{overlay_id}/proof.jpg")
+async def overlay_proof(overlay_id: str):
+    path = proof_path(overlay_id)
+    if not path.exists():
+        raise HTTPException(404, "no proof captured for this overlay")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@app.get("/api/channels/{channel_id}/alerts")
+async def channel_alerts(channel_id: str, hours: float = 24.0, limit: int = 200):
+    if not store.get_channel(channel_id):
+        raise HTTPException(404, "channel not found")
+    since = datetime.now(timezone.utc) - timedelta(hours=max(0.25, min(hours, 24 * 31)))
+    return tracking.alerts(channel_id, since, max(1, min(limit, 1000)))
+
+
 # --- insights --------------------------------------------------------------
 
 def _channel_insights(ch: Channel) -> dict:
@@ -1191,6 +1423,7 @@ async def delete_channel_ep(channel_id: str):
         raise HTTPException(404, "channel not found")
     _teardown_processing(ch)
     store.delete_channel(channel_id)
+    tracking.forget_channel(channel_id)
     log.info("deleted channel=%s", channel_id)
     await _broadcast({"type": "channel_deleted", "channel_id": channel_id})
     return {"ok": True}
@@ -1505,6 +1738,20 @@ async def _publish_changes(changes: list) -> None:
                  o.channel_id, o.start_pdt.isoformat(), o.end_pdt.isoformat(),
                  last.get("reason", ""))
         await _broadcast({"type": kind, "overlay": o.model_dump(mode="json")})
+        typ = o.overlay_type.value.replace("_", " ")
+        if action == "dropped":
+            await tracking.alert(o.channel_id, "dropped", "warning",
+                                 f"{typ} overlay dropped: {last.get('reason', '')}", overlay_id=o.id)
+        elif last.get("event") == "ended_early":
+            tracking.mark(o.id, cut_short=True)
+            reason = last.get("reason", "ad break")
+            again = "not replayed again" not in reason
+            reason = reason.replace(" (already a replay, not replayed again)", "")
+            await tracking.alert(o.channel_id, "cut_short", "info",
+                                 f"{typ} overlay cut short by an {reason}; " +
+                                 ("replaying it after the break" if again
+                                  else "it was already a replay, so it is not replayed again"),
+                                 overlay_id=o.id)
 
 
 async def _apply_policy(ch: Channel, output_edge: datetime) -> None:
@@ -1595,6 +1842,41 @@ def _materialize_rules(ch: Channel, earliest: datetime, force: bool = False) -> 
     return created
 
 
+_proof_tried: set = set()
+
+
+async def _check_delivery(ch: Channel, output_edge: datetime) -> None:
+    """Alert on overlays whose window has passed without airing, and grab a proof
+    still for overlays that have aired (one per tick, from an on-disk segment)."""
+    grace = timedelta(seconds=10)
+    for o in store.overlays_for_channel(ch.id):
+        if (o.enabled and o.outcome is None and o.end_pdt + grace < output_edge
+                and store.injected_count(o.id) == 0
+                and o.end_pdt > output_edge - timedelta(hours=1)):
+            await tracking.alert(ch.id, "not_aired", "error",
+                                 f"{o.overlay_type.value.replace('_', ' ')} overlay "
+                                 f"{o.start_pdt.isoformat(timespec='seconds')} – "
+                                 f"{o.end_pdt.isoformat(timespec='seconds')} never aired "
+                                 f"(no viewer was playing, or every segment missed its transcode).",
+                                 overlay_id=o.id)
+    for r in tracking.for_channel(ch.id):
+        if r.proof or not r.aired or r.overlay_id in _proof_tried:
+            continue
+        seqs = sorted(r.aired)
+        seq = seqs[1] if len(seqs) > 2 else seqs[0]
+        _, dur, comp = r.aired[seq]
+        f = pool.segment_path(ch.id, 0, comp, seq)
+        if not f.exists():
+            # Not written yet for the newest seq, or already swept: try once more later.
+            if len(seqs) >= 3 or output_edge - (r.air_window()[1] or output_edge) > timedelta(minutes=5):
+                _proof_tried.add(r.overlay_id)
+            continue
+        _proof_tried.add(r.overlay_id)
+        if await capture_proof(f, r.overlay_id, offset_s=min(2.0, max(0.0, (dur or 2.0) / 2))):
+            tracking.mark(r.overlay_id, proof=True)
+        break
+
+
 async def _prewarm_channel(ch: Channel) -> None:
     """Per channel, every tick:
 
@@ -1620,7 +1902,13 @@ async def _prewarm_channel(ch: Channel) -> None:
         for o in _materialize_rules(ch, _earliest_from(ch, output_edge)):
             await _broadcast({"type": "overlay_dropped" if o.outcome else "overlay_created",
                               "overlay": o.model_dump(mode="json")})
+            if o.outcome == "dropped":
+                await tracking.alert(ch.id, "dropped", "warning",
+                                     f"automation occurrence dropped: {o.history[-1]['reason']}",
+                                     overlay_id=o.id)
         await _apply_policy(ch, output_edge)
+        await _check_delivery(ch, output_edge)
+    tracking.flush()
 
     overlays = [o for o in store.overlays_for_channel(ch.id) if o.enabled]
     if not overlays:
@@ -1662,6 +1950,7 @@ async def _retention_loop() -> None:
         try:
             await asyncio.to_thread(retention.sweep_segments)
             pool.prune(config.SEGMENT_RETENTION_SECONDS)
+            await asyncio.to_thread(sweep_proof)
             _prune_origin_cache()
         except Exception as exc:  # noqa: BLE001
             log.warning("retention sweep failed: %s", exc)
@@ -1741,10 +2030,19 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
         if decided is not None:
             for oid in store.comp_members(decided):
                 store.mark_injected(oid, seg.seq)
+                o = store.get_overlay(oid)
+                if o is not None:
+                    tracking.aired(o, seg.seq, seg.pdt, seg.duration or 0.0, decided)
             rel = segment_path(channel_id, variant_index, decided, seg.seq)
             return ("overlay", rel, decided)
         if not in_break:
             _log_skip(channel_id, cid, seg.seq, nready, len(ch.variants))
+            for o in members:
+                if tracking.skipped(o, seg.seq):
+                    _pending_alerts.append((channel_id, "skip", "warning",
+                        f"{o.overlay_type.value.replace('_', ' ')} overlay missed segment {seg.seq}: "
+                        f"the transcode was not ready on every variant in time, so viewers got "
+                        f"the plain stream for it.", o.id))
         return ("origin", seg.uri, None)
 
     before_max = tl.max_frozen_seq
@@ -1761,17 +2059,35 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
                  len(out.segments), len(overlays), n_overlay,
                  out.discontinuity_sequence, tl.max_frozen_seq)
 
-    return PlainTextResponse(manifest.render_media(out),
-                             media_type="application/vnd.apple.mpegurl")
+    await _drain_alerts()
+    text = manifest.render_media(out)
+    # Overlaid segment URLs carry the viewer's session so each delivery can be
+    # counted per viewer (impressions); origin segments are untouched.
+    prefix = f"{config.PUBLIC_PATH}/segment/"
+    sid = re.sub(r"[^A-Za-z0-9_-]", "", session_id)[:64]
+    text = "\n".join(f"{ln}?s={sid}" if ln.startswith(prefix) else ln for ln in text.split("\n"))
+    return PlainTextResponse(text, media_type="application/vnd.apple.mpegurl")
+
+
+# Alerts raised inside decide() (sync), sent once the playlist is rendered.
+_pending_alerts: list = []
+
+
+async def _drain_alerts() -> None:
+    while _pending_alerts:
+        cid, kind, sev, msg, oid = _pending_alerts.pop(0)
+        await tracking.alert(cid, kind, sev, msg, overlay_id=oid)
 
 
 @app.get("/segment/{channel_id}/{variant_index}/{overlay_id}/{seq}.ts")
-async def serve_segment(channel_id: str, variant_index: int, overlay_id: str, seq: int):
+async def serve_segment(channel_id: str, variant_index: int, overlay_id: str, seq: int,
+                        s: Optional[str] = None):
     path = pool.segment_path(channel_id, variant_index, overlay_id, seq)
     if not path.exists():
         log.warning("segment requested but not on disk: ch=%s v%s overlay=%s seq=%s",
                     channel_id, variant_index, overlay_id, seq)
         raise HTTPException(404, "segment not ready")
+    tracking.hit(store.comp_members(overlay_id), variant_index, s)
     return FileResponse(path, media_type="video/mp2t")
 
 

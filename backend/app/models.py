@@ -52,6 +52,9 @@ class Channel(BaseModel):
     # ends plus ``ad_guard_seconds``.
     protect_ad_breaks: bool = True
     ad_guard_seconds: float = 10.0
+    # Alerts (skips, overlays that never aired, failed transcodes) are POSTed here
+    # as JSON when set.
+    alert_webhook_url: Optional[str] = None
 
 
 class OverlayEvent(BaseModel):
@@ -107,6 +110,7 @@ class UpdateChannelRequest(BaseModel):
     master_url: Optional[str] = None  # changing this re-probes the variants
     protect_ad_breaks: Optional[bool] = None
     ad_guard_seconds: Optional[float] = Field(default=None, ge=0, le=300)
+    alert_webhook_url: Optional[str] = None   # "" clears it
 
 
 class OverlayRule(BaseModel):

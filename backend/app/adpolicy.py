@@ -8,7 +8,8 @@ Run every tick against a channel's overlays and the breaks its BreakTracker know
   before the planned duration) pulls the overlay back, and an open break (no
   duration yet) keeps pushing it until the CUE-IN.
 * An overlay already on air when a break starts ends at the break, and a full-length
-  replay is scheduled for after the break (plus the guard).
+  replay is scheduled for after the break (plus the guard). A replay that is cut
+  short in turn is not replayed again.
 * A delay must not create a squeeze clash: a manual overlay is pushed after the
   overlay it would clash with; an automation occurrence (or its replay) is dropped
   instead, so the rule's cadence is kept — but only once the break's end is known.
@@ -131,6 +132,11 @@ def apply(overlays: list, breaks: list, ctx: Context,
                               "to": _iso(b.start)})
             changes.append(("updated", o))
             if old_end - b.start <= _EPS:
+                continue
+            if o.replay_of:
+                # One replay per overlay: on a stream with frequent breaks a replay
+                # cut short again would otherwise be replayed forever.
+                o.history[-1]["reason"] += " (already a replay, not replayed again)"
                 continue
             r = o.model_copy(deep=True)
             r.id = new_id()
