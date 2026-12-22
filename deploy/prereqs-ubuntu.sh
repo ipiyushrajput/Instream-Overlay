@@ -45,8 +45,32 @@ apt-get install -y -q ca-certificates curl gnupg git rsync iproute2 unzip \
 # --- Python 3.12+ -----------------------------------------------------------
 python_ok() { "$1" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; }
 
+# After a release upgrade (e.g. 22.04 -> 24.04), Python 3.12 packages built for the old
+# release by the deadsnakes PPA (versions like 3.12.16-1+jammy1) are still installed. Their
+# version numbers are higher than the new release's own 3.12 build, so apt keeps them and
+# then cannot install python3.12-dev ("held broken packages"). Put them back on Ubuntu's
+# own build (same 3.12 minor version, so nothing that uses it changes) and drop the PPA.
+replace_stale_python() {
+  local stale p keep="" drop="" pin=/etc/apt/preferences.d/tvpstudio-python312
+  stale="$(dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' \
+             'python3.12*' 'libpython3.12*' 2>/dev/null | awk '$1 ~ /^ii/ && $3 !~ /ubuntu/ {print $2}')"
+  [ -n "$stale" ] || return 0
+  log "Replacing Python 3.12 packages left from an older Ubuntu release: $(echo $stale)"
+  rm -f /etc/apt/sources.list.d/deadsnakes-ubuntu-ppa-*.list \
+        /etc/apt/sources.list.d/deadsnakes-ubuntu-ppa-*.sources
+  printf 'Package: python3.12* libpython3.12*\nPin: release o=Ubuntu\nPin-Priority: 1001\n' > "$pin"
+  apt-get update -q
+  for p in $stale; do
+    if apt-cache madison "$p" 2>/dev/null | grep -q ubuntu; then keep="$keep $p"; else drop="$drop $p-"; fi
+  done
+  # One transaction: back to Ubuntu's build, PPA-only packages removed, dev headers added.
+  apt-get install -y -q --allow-downgrades $keep $drop python3-venv python3-dev
+  rm -f "$pin"
+}
+
 if command -v python3 >/dev/null && python_ok python3; then
   log "Python $(python3 -V 2>&1 | cut -d' ' -f2) is new enough"
+  replace_stale_python
   apt-get install -y -q python3-venv python3-dev
 else
   log "Python 3.12 from the deadsnakes PPA (this release ships $(python3 -V 2>&1 || echo none))"
