@@ -98,7 +98,7 @@ export default function OverlayControls({ channelId, playheadPdt, onChange, onLo
   const tile = (active) => cx(
     "flex flex-col items-center gap-1.5 rounded-tile border p-2 text-micro font-semibold transition-colors duration-150",
     active ? "border-brand-600 bg-brand-50 text-brand-600"
-           : "border-surface-line bg-white text-ink-soft hover:border-surface-lineStrong hover:bg-surface-sunken",
+           : "border-surface-line bg-surface text-ink-soft hover:border-surface-lineStrong hover:bg-surface-sunken",
   );
   const upcoming = win?.upcoming_segments || [];
 
@@ -126,7 +126,7 @@ export default function OverlayControls({ channelId, playheadPdt, onChange, onLo
             {assets.map((a) => (
               <button type="button" key={a.id} title={a.name} className={tile(assetId === a.id)}
                       onClick={() => setAssetId(a.id)} aria-pressed={assetId === a.id}>
-                <img className="aspect-video w-full rounded-[4px] bg-ink object-contain" src={api.assetUrl(a)} alt={a.name} loading="lazy" />
+                <img className="aspect-video w-full rounded-[4px] bg-night object-contain" src={api.assetUrl(a)} alt={a.name} loading="lazy" />
                 <span className="w-full truncate">{a.name}</span>
               </button>
             ))}
@@ -158,7 +158,7 @@ export default function OverlayControls({ channelId, playheadPdt, onChange, onLo
                           onClick={() => { setPicked(s); setPickOffset(0); }}
                           title={s.selectable ? "" : "Too soon to transcode"}
                           className={cx(tile(picked?.seq === s.seq), "w-28 shrink-0 disabled:cursor-not-allowed disabled:opacity-40")}>
-                    <img className="aspect-video w-full rounded-[4px] bg-ink object-cover" src={api.segmentThumbUrl(channelId, s.seq)} alt="" loading="lazy" />
+                    <img className="aspect-video w-full rounded-[4px] bg-night object-cover" src={api.segmentThumbUrl(channelId, s.seq)} alt="" loading="lazy" />
                     <span className="font-mono">{fmtTime(new Date(s.pdt))}</span>
                   </button>
                 ))}

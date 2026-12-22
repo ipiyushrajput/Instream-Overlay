@@ -26,7 +26,7 @@ export default function Report() {
     ["Delayed by ad breaks", t.delayed_by_ads], ["Ad breaks", `${t.ad_breaks} (${fmtDuration(t.ad_seconds)})`],
   ];
   return (
-    <div className="report mx-auto max-w-[1000px] space-y-6 bg-white p-8 text-ink">
+    <div className="report mx-auto max-w-[1000px] space-y-6 bg-surface p-8 text-ink">
       <header className="flex items-start justify-between gap-4 border-b border-surface-line pb-4">
         <div>
           <p className="label">TV Plus STUDIO · Delivery report</p>

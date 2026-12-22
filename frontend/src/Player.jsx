@@ -76,6 +76,6 @@ export default function Player({ src, onError, onClock }) {
 
   return (
     <video ref={videoRef} controls muted playsInline
-           className="aspect-video w-full rounded-tile bg-ink" />
+           className="aspect-video w-full rounded-tile bg-night" />
   );
 }

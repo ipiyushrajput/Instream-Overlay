@@ -152,9 +152,9 @@ export default function Dashboard({ channel, onChannel }) {
       </div>
 
       {proof && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/60 p-6" role="dialog" aria-label="Proof of air"
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-night/60 p-6" role="dialog" aria-label="Proof of air"
              onClick={() => setProof(null)}>
-          <figure className="relative max-w-4xl rounded-card bg-white p-3 shadow-lg" onClick={(e) => e.stopPropagation()}>
+          <figure className="relative max-w-4xl rounded-card bg-surface p-3 shadow-lg" onClick={(e) => e.stopPropagation()}>
             <button type="button" className="btn-ghost btn-sm absolute right-4 top-4" onClick={() => setProof(null)}>Close</button>
             <img className="w-full rounded-[6px]" src={api.proofUrl(proof.overlay_id)} alt="Frame from the aired segment" />
             <figcaption className="mt-2 text-small text-ink-muted">
@@ -315,7 +315,7 @@ export function BarChart({ points, field, daily, unit, height = 150, print = fal
         })}
       </svg>
       {hover && !print && (
-        <div className="pointer-events-none absolute top-0 z-10 -translate-x-1/2 whitespace-nowrap rounded-[6px] bg-ink px-2 py-1 text-micro text-white shadow"
+        <div className="pointer-events-none absolute top-0 z-10 -translate-x-1/2 whitespace-nowrap rounded-[6px] bg-night px-2 py-1 text-micro text-white shadow"
              style={{ left: hover.x }}>
           {label(points[hover.i])} · <b>{points[hover.i][field]}</b> {unit}
         </div>

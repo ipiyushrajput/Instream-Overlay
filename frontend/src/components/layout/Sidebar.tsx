@@ -74,7 +74,7 @@ export function Sidebar({
 }: {
   collapsed: boolean
   onToggle: () => void
-  health: { ok: boolean; label: string; detail: string }
+  health: { ok: boolean; state?: string; label: string; detail: string }
 }) {
   return (
     <nav
@@ -148,28 +148,19 @@ export function Sidebar({
         </button>
       </div>
 
-      <div className="border-t border-rail-border px-4 py-4">
+      {/* System health as a single dot: green healthy, red degraded or unreachable,
+          grey while checking. The detail is in the tooltip and for screen readers. */}
+      <div className={cx('flex border-t border-rail-border py-4', collapsed ? 'justify-center' : 'px-5')}>
         <span
+          role="status"
+          aria-label={health.detail ? `${health.label}: ${health.detail}` : health.label}
+          title={health.detail ? `${health.label}: ${health.detail}` : health.label}
           className={cx(
-            'inline-flex items-center gap-1.5 rounded-pill px-2.5 py-1 text-[10px] font-semibold uppercase tracking-[0.08em]',
-            health.ok ? 'bg-clean-50 text-clean-600' : 'bg-pink-50 text-pink-600',
-            collapsed && 'px-1.5',
+            'inline-block h-2.5 w-2.5 rounded-full ring-4',
+            health.state === 'checking' ? 'bg-rail-muted ring-rail-muted/20'
+              : health.ok ? 'bg-clean-500 ring-clean-500/20' : 'bg-pink-500 ring-pink-500/25',
           )}
-          title={health.detail}
-        >
-          <span
-            className={cx(
-              'inline-block h-1.5 w-1.5 rounded-full',
-              health.ok ? 'bg-clean-500' : 'bg-pink-500',
-            )}
-          />
-          {!collapsed && health.label}
-        </span>
-        {!collapsed && (
-          <p className="mt-2 line-clamp-3 text-[11px] leading-snug text-rail-muted" title={health.detail}>
-            {health.detail}
-          </p>
-        )}
+        />
       </div>
     </nav>
   )

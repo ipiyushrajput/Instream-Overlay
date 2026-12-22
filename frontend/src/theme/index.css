@@ -3,6 +3,136 @@
 @tailwind utilities;
 
 /*
+ * Light and dark themes. Every colour token is a CSS variable (RGB channels, so Tailwind's
+ * opacity modifiers work), switched by the "dark" class on <html>. Components use the
+ * tokens only, so the whole portal changes theme together. The rail is dark in both.
+ */
+:root {
+  --c-brand-50: 238 241 252;
+  --c-brand-100: 221 226 247;
+  --c-brand-200: 185 194 236;
+  --c-brand-300: 141 155 222;
+  --c-brand-400: 85 104 196;
+  --c-brand-500: 43 65 174;
+  --c-brand-600: 20 40 160;
+  --c-brand-700: 16 31 128;
+  --c-brand-800: 12 23 96;
+  --c-brand-900: 8 16 64;
+  --c-violet-50: 245 236 253;
+  --c-violet-100: 235 219 251;
+  --c-violet-200: 215 187 245;
+  --c-violet-300: 182 129 234;
+  --c-violet-500: 123 44 191;
+  --c-violet-600: 102 34 159;
+  --c-violet-700: 78 26 122;
+  --c-pink-50: 255 236 241;
+  --c-pink-100: 255 217 226;
+  --c-pink-200: 255 179 196;
+  --c-pink-300: 255 126 155;
+  --c-pink-500: 255 45 85;
+  --c-pink-600: 224 17 66;
+  --c-pink-700: 176 11 51;
+  --c-clean-50: 231 247 238;
+  --c-clean-100: 203 238 219;
+  --c-clean-500: 18 134 76;
+  --c-clean-600: 15 123 69;
+  --c-ink: 11 16 32;
+  --c-ink-soft: 49 56 77;
+  --c-ink-muted: 102 112 133;
+  --c-ink-faint: 152 160 180;
+  --c-surface: 255 255 255;
+  --c-surface-sunken: 244 245 249;
+  --c-surface-raised: 250 251 253;
+  --c-surface-line: 230 232 240;
+  --c-surface-lineStrong: 212 216 230;
+}
+
+:root.dark {
+  color-scheme: dark;
+  --c-brand-50: 22 29 66;
+  --c-brand-100: 29 39 86;
+  --c-brand-200: 43 56 120;
+  --c-brand-300: 70 89 179;
+  --c-brand-400: 108 130 235;
+  --c-brand-500: 93 117 238;
+  --c-brand-600: 84 112 240;
+  --c-brand-700: 113 137 244;
+  --c-brand-800: 147 165 247;
+  --c-brand-900: 185 198 250;
+  --c-violet-50: 34 22 58;
+  --c-violet-100: 45 29 77;
+  --c-violet-200: 67 41 111;
+  --c-violet-300: 142 90 214;
+  --c-violet-500: 168 116 235;
+  --c-violet-600: 185 138 240;
+  --c-violet-700: 203 166 245;
+  --c-pink-50: 58 18 32;
+  --c-pink-100: 76 22 41;
+  --c-pink-200: 110 31 57;
+  --c-pink-300: 194 68 102;
+  --c-pink-500: 255 77 112;
+  --c-pink-600: 255 107 135;
+  --c-pink-700: 255 143 165;
+  --c-clean-50: 15 44 30;
+  --c-clean-100: 21 61 41;
+  --c-clean-500: 45 190 114;
+  --c-clean-600: 63 209 132;
+  --c-ink: 231 234 245;
+  --c-ink-soft: 197 203 221;
+  --c-ink-muted: 152 160 184;
+  --c-ink-faint: 105 113 140;
+  --c-surface: 19 26 44;
+  --c-surface-sunken: 10 15 30;
+  --c-surface-raised: 24 32 54;
+  --c-surface-line: 37 45 69;
+  --c-surface-lineStrong: 54 63 92;
+}
+
+/* Printing (the delivery report) is always light. */
+@media print {
+  :root, :root.dark {
+    color-scheme: light;
+  --c-brand-50: 238 241 252;
+  --c-brand-100: 221 226 247;
+  --c-brand-200: 185 194 236;
+  --c-brand-300: 141 155 222;
+  --c-brand-400: 85 104 196;
+  --c-brand-500: 43 65 174;
+  --c-brand-600: 20 40 160;
+  --c-brand-700: 16 31 128;
+  --c-brand-800: 12 23 96;
+  --c-brand-900: 8 16 64;
+  --c-violet-50: 245 236 253;
+  --c-violet-100: 235 219 251;
+  --c-violet-200: 215 187 245;
+  --c-violet-300: 182 129 234;
+  --c-violet-500: 123 44 191;
+  --c-violet-600: 102 34 159;
+  --c-violet-700: 78 26 122;
+  --c-pink-50: 255 236 241;
+  --c-pink-100: 255 217 226;
+  --c-pink-200: 255 179 196;
+  --c-pink-300: 255 126 155;
+  --c-pink-500: 255 45 85;
+  --c-pink-600: 224 17 66;
+  --c-pink-700: 176 11 51;
+  --c-clean-50: 231 247 238;
+  --c-clean-100: 203 238 219;
+  --c-clean-500: 18 134 76;
+  --c-clean-600: 15 123 69;
+  --c-ink: 11 16 32;
+  --c-ink-soft: 49 56 77;
+  --c-ink-muted: 102 112 133;
+  --c-ink-faint: 152 160 180;
+  --c-surface: 255 255 255;
+  --c-surface-sunken: 244 245 249;
+  --c-surface-raised: 250 251 253;
+  --c-surface-line: 230 232 240;
+  --c-surface-lineStrong: 212 216 230;
+  }
+}
+
+/*
  * Signal Clarity.
  *
  * Broad white fields separate decisions from measurements; a stable dark rail anchors the
@@ -60,7 +190,7 @@ body {
   /* --- surfaces ---------------------------------------------------------- */
 
   .card {
-    @apply rounded-card border border-surface-line bg-white shadow-card;
+    @apply rounded-card border border-surface-line bg-surface shadow-card;
   }
 
   .card-pad {
@@ -118,7 +248,7 @@ body {
   }
 
   .btn-ghost {
-    @apply btn border-surface-line bg-white text-ink hover:border-surface-lineStrong
+    @apply btn border-surface-line bg-surface text-ink hover:border-surface-lineStrong
       hover:bg-surface-sunken;
   }
 
@@ -131,7 +261,7 @@ body {
   }
 
   .input {
-    @apply w-full rounded-tile border border-surface-line bg-white px-3 py-2 text-body text-ink
+    @apply w-full rounded-tile border border-surface-line bg-surface px-3 py-2 text-body text-ink
       transition-colors duration-150 placeholder:text-ink-faint
       hover:border-surface-lineStrong focus:border-brand-600 focus:outline-none
       focus:ring-4 focus:ring-brand-600/10 disabled:bg-surface-sunken disabled:text-ink-muted;
@@ -179,7 +309,7 @@ body {
   }
 
   .table thead th {
-    @apply whitespace-nowrap border-b border-surface-line bg-white px-5 py-2.5 text-left
+    @apply whitespace-nowrap border-b border-surface-line bg-surface px-5 py-2.5 text-left
       text-label uppercase text-ink-muted;
   }
 
@@ -271,7 +401,7 @@ body {
   .tl-live-lbl {
     @apply absolute -top-0.5 left-1.5 whitespace-nowrap rounded px-[3px] text-[10px]
       font-semibold uppercase tracking-[0.06em] text-pink-500;
-    background: rgba(255, 255, 255, 0.88);
+    background: rgb(var(--c-surface) / 0.88);
   }
   .tl-play {
     @apply absolute top-5 z-[5] h-9 w-1 -translate-x-1/2 rounded-[3px] bg-ink;

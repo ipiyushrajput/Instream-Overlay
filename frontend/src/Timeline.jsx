@@ -72,7 +72,11 @@ export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, 
   const span = Math.max(30000, right - left);
   const pos = (t) => clampPos(((t - left) / span) * 100);
   // Open breaks (no CUE-IN yet) run to the right edge.
-  const ads = adBreaks.map((b) => ({ ...b, s: parse(b.start), e: parse(b.end) ?? right }))
+  // An open break (no CUE-IN yet) is drawn to its assumed end: at most 10 minutes.
+  const ads = adBreaks.map((b) => {
+    const s = parse(b.start);
+    return { ...b, s, e: parse(b.end) ?? parse(b.effective_end) ?? (s == null ? null : s + 600000) };
+  })
     .filter((b) => b.s != null && b.e > left && b.s < right);
   const inAd = ads.find((b) => phNow >= b.s && phNow < b.e);
 

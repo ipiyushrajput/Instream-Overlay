@@ -27,7 +27,7 @@ export default function EditOverlay({ overlay, onClose, onSaved }) {
   }
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-ink/50 p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-night/50 p-4" onClick={onClose}>
       <div className="card w-full max-w-md" onClick={(e) => e.stopPropagation()}>
         <CardHeader title="Move overlay" subtitle={`${overlay.overlay_type.replace("_", " ")} · now ${fmtTime(s0)}`}
                     actions={<button className="btn-quiet" onClick={onClose} aria-label="Close"><IconClose size={16} /></button>} />

@@ -7,10 +7,10 @@ import { LOGO_CORNERS, TYPE_DIAGRAM, TYPE_POCKET } from "../lib/overlayTypes.js"
 
 // A checkerboard behind each image, so a transparent pocket reads as transparent.
 const CHECKER = {
-  backgroundColor: "#e9ecf3",
+  backgroundColor: "rgb(var(--c-surface-line))",
   backgroundImage:
-    "linear-gradient(45deg,#d4d8e6 25%,transparent 25%),linear-gradient(-45deg,#d4d8e6 25%,transparent 25%)," +
-    "linear-gradient(45deg,transparent 75%,#d4d8e6 75%),linear-gradient(-45deg,transparent 75%,#d4d8e6 75%)",
+    "linear-gradient(45deg,rgb(var(--c-surface-lineStrong)) 25%,transparent 25%),linear-gradient(-45deg,rgb(var(--c-surface-lineStrong)) 25%,transparent 25%)," +
+    "linear-gradient(45deg,transparent 75%,rgb(var(--c-surface-lineStrong)) 75%),linear-gradient(-45deg,transparent 75%,rgb(var(--c-surface-lineStrong)) 75%)",
   backgroundSize: "16px 16px",
   backgroundPosition: "0 0,0 8px,8px -8px,-8px 0",
 };
@@ -18,7 +18,7 @@ const CHECKER = {
 export function TypeDiagram({ type, className }) {
   return (
     <span className={cx("relative block aspect-video overflow-hidden rounded-[4px] border border-surface-lineStrong bg-surface-sunken", className)}>
-      <i className="absolute rounded-[2px] bg-ink/70" style={TYPE_POCKET[type] || { inset: 0 }} />
+      <i className="absolute rounded-[2px] bg-night/70" style={TYPE_POCKET[type] || { inset: 0 }} />
       {(TYPE_DIAGRAM[type] || []).map((box, i) => (
         <i key={i} className="absolute rounded-[2px] bg-brand-600" style={box} />
       ))}
@@ -54,7 +54,7 @@ function PreviewModal({ asset, type, onClose }) {
   useEffect(() => { setLoading(true); setFailed(""); }, [src]);
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-ink/50 p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-night/50 p-4" onClick={onClose}>
       <div className="card w-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
         <CardHeader title={`Preview · ${asset.name}`}
                     actions={<button className="btn-quiet" onClick={onClose} aria-label="Close"><IconClose size={16} /></button>} />
@@ -86,7 +86,7 @@ function PreviewModal({ asset, type, onClose }) {
               </Field>
             </div>
           )}
-          <div className="relative overflow-hidden rounded-tile bg-ink" style={{ aspectRatio: "16 / 9" }}>
+          <div className="relative overflow-hidden rounded-tile bg-night" style={{ aspectRatio: "16 / 9" }}>
             {loading && !failed && (
               <div className="absolute inset-0 flex items-center justify-center"><Spinner label="Rendering preview" /></div>
             )}
@@ -116,7 +116,7 @@ function AssetCard({ asset, onChanged, onPreview }) {
         <div className="relative flex aspect-video items-center justify-center p-2" style={CHECKER}>
           <img src={api.assetUrl(asset)} alt={asset.name} className="max-h-full max-w-full object-contain" loading="lazy" />
           {asset.motion && (
-            <span className="absolute right-2 top-2 rounded-full bg-ink/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-white">
+            <span className="absolute right-2 top-2 rounded-full bg-night/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-white">
               ▶ {Math.round(asset.duration * 10) / 10}s{asset.has_audio ? " · sound" : ""}
             </span>
           )}

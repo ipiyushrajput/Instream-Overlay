@@ -43,18 +43,18 @@ function useRailHealth() {
     return () => { alive = false; clearInterval(timer); };
   }, []);
 
-  if (failed) return { ok: false, label: "Backend offline", detail: "Not responding." };
-  if (!health) return { ok: true, label: "Checking", detail: "" };
+  if (failed) return { ok: false, state: "down", label: "Backend offline", detail: "" };
+  if (!health) return { ok: true, state: "checking", label: "Checking", detail: "" };
   const degraded = health.degraded || [];
   if (degraded.length) {
     return {
       ok: false,
+      state: "degraded",
       label: "Degraded",
       detail: degraded.map((d) => DEGRADED[d] || `${d} is failing.`).join(" "),
     };
   }
-  const env = (health.env || "local").toUpperCase();
-  return { ok: true, label: `Healthy · ${env}`, detail: `${health.channels ?? 0} channel${health.channels === 1 ? "" : "s"}` };
+  return { ok: true, state: "ok", label: "Healthy", detail: "" };
 }
 
 export default function App() {

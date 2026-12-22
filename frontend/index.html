@@ -21,9 +21,18 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
-    <title>TV Plus STUDIO — Instream Overlays</title>
+    <title>TV Plus STUDIO</title>
   </head>
   <body>
+    <!-- Apply the saved (or system) theme before the first paint, so there is no flash. -->
+    <script>
+      (function () {
+        var t = null;
+        try { t = localStorage.getItem("tvps-theme"); } catch (e) {}
+        if (!t) t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        if (t === "dark") document.documentElement.classList.add("dark");
+      })();
+    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>

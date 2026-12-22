@@ -211,7 +211,7 @@ export default function ChannelConsole() {
                           <td><span className={STATUS_CHIP[o.status] || "chip-neutral"}>{o.status}</span></td>
                           <td>
                             <div className="flex items-center gap-2">
-                              <img className="h-7 w-12 rounded-[3px] bg-ink object-contain"
+                              <img className="h-7 w-12 rounded-[3px] bg-night object-contain"
                                    src={api.artThumbUrl(o.image_filename)} alt="" />
                               <span className="whitespace-nowrap font-semibold capitalize">{o.overlay_type.replace("_", " ")}</span>
                             </div>

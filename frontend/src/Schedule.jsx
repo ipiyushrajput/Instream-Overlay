@@ -66,7 +66,8 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
   const graphics = pack(items.filter((o) => !SQUEEZE.has(o.overlay_type)));
   const gRows = Math.max(1, ...graphics.map((g) => g.row + 1));
   const sRows = Math.max(1, ...squeezes.map((g) => g.row + 1));
-  const ads = (breaks || []).map((b) => ({ ...b, s: t0(b.start), e: b.end ? t0(b.end) : now + 60000 }))
+  const ads = (breaks || []).map((b) => ({ ...b, s: t0(b.start),
+    e: b.end ? t0(b.end) : b.effective_end ? t0(b.effective_end) : t0(b.start) + 600000 }))
     .filter((b) => b.e > left && b.s < right);
 
   const movable = (o) => o.status === "scheduled" && earliest != null && o.s > earliest;
