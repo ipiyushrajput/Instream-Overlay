@@ -160,6 +160,19 @@ if [ ! -f "$ENV_FILE" ]; then
       "$REPO_ROOT/backend/.env.example" > "$ENV_FILE"
   note "created $ENV_FILE — set TVPS_ENV and the DB_* values, then re-run this script."
 fi
+# An existing .env keeps its values, but the data and log folders must be set: empty,
+# the backend falls back to folders under $PREFIX, which the service user cannot write.
+for kv in "OVERLAY_DATA_DIR=${DATA_DIR}" "OVERLAY_LOG_DIR=${LOG_DIR}"; do
+  key="${kv%%=*}"
+  if ! grep -qE "^${key}=[^[:space:]]" "$ENV_FILE"; then
+    if grep -qE "^${key}=" "$ENV_FILE"; then
+      sed -i "s|^${key}=.*|${kv}|" "$ENV_FILE"
+    else
+      printf '%s\n' "$kv" >> "$ENV_FILE"
+    fi
+    note "set ${kv} in $ENV_FILE (it was empty)"
+  fi
+done
 chmod 600 "$ENV_FILE"
 chown -R "$SERVICE_USER:$SERVICE_USER" "$PREFIX/backend" "$DATA_DIR" "$LOG_DIR"
 

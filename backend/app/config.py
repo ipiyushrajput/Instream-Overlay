@@ -12,6 +12,7 @@ without it, naming what is missing. See .env.example.
 from __future__ import annotations
 
 import logging
+import sys
 import logging.handlers
 import os
 from dataclasses import dataclass
@@ -260,10 +261,46 @@ LOG_LEVEL = _str("OVERLAY_LOG_LEVEL", "INFO").upper()
 LOG_DIR = Path(_str("OVERLAY_LOG_DIR", str(REPO_ROOT / "logs")))
 
 
+def _whoami() -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except Exception:  # noqa: BLE001 (Windows has no pwd)
+        return "this user"
+
+
 def ensure_dirs() -> None:
-    SEGMENT_DIR.mkdir(parents=True, exist_ok=True)
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    """Create the data folders, or stop with a message that says what to fix.
+    The log folder is optional: without it, logs still go to stdout (journald)."""
+    for d in (SEGMENT_DIR, UPLOAD_DIR):
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ConfigError(
+                f"OVERLAY_DATA_DIR ({DATA_DIR}) is not writable by {_whoami()}: {exc.strerror}. "
+                f"Set OVERLAY_DATA_DIR in backend/.env to a folder that user owns "
+                f"(deploy/install.sh uses /var/lib/tvpstudio).") from None
+    _log_dir_ok()
+
+
+_LOG_DIR_WARNED = False
+
+
+def _log_dir_ok() -> bool:
+    global _LOG_DIR_WARNED
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        probe = LOG_DIR / ".write-test"
+        probe.touch()
+        probe.unlink()
+        return True
+    except OSError as exc:
+        if not _LOG_DIR_WARNED:
+            _LOG_DIR_WARNED = True
+            print(f"WARNING: log folder {LOG_DIR} is not writable by {_whoami()} ({exc.strerror}); "
+                  f"logging to stdout only. Set OVERLAY_LOG_DIR in backend/.env "
+                  f"(deploy/install.sh uses /var/log/tvpstudio).", file=sys.stderr, flush=True)
+        return False
 
 
 def setup_logging() -> logging.Logger:
@@ -271,15 +308,17 @@ def setup_logging() -> logging.Logger:
     the uvicorn console) plus a rotating file handler in ``<repo>/logs``. The
     same file handler is attached to uvicorn's loggers so HTTP access/errors
     land in the file too."""
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    to_file = _log_dir_ok()
     level = getattr(logging, LOG_LEVEL, logging.INFO)
     fmt = logging.Formatter(
         "%(asctime)s %(levelname)-7s %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S")
 
-    file_handler = logging.handlers.RotatingFileHandler(
-        LOG_DIR / "backend.log", maxBytes=5_000_000, backupCount=5)
-    file_handler.setFormatter(fmt)
+    file_handler = None
+    if to_file:
+        file_handler = logging.handlers.RotatingFileHandler(
+            LOG_DIR / "backend.log", maxBytes=5_000_000, backupCount=5)
+        file_handler.setFormatter(fmt)
 
     logger = logging.getLogger("overlay")
     if not any(isinstance(h, logging.StreamHandler) and
@@ -289,15 +328,18 @@ def setup_logging() -> logging.Logger:
         stream.setFormatter(fmt)
         logger.addHandler(stream)
     # Avoid duplicate file handlers on reload.
-    if not any(isinstance(h, logging.handlers.RotatingFileHandler) for h in logger.handlers):
+    if file_handler and not any(isinstance(h, logging.handlers.RotatingFileHandler)
+                                for h in logger.handlers):
         logger.addHandler(file_handler)
     logger.setLevel(level)
     logger.propagate = False
 
     # Capture uvicorn's request/error logs in the same file.
-    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+    # (Not on "uvicorn" itself: uvicorn.error propagates to it, which wrote every
+    # line twice.)
+    for name in ("uvicorn.error", "uvicorn.access"):
         ul = logging.getLogger(name)
-        if not any(isinstance(h, logging.handlers.RotatingFileHandler)
-                   for h in ul.handlers):
+        if file_handler and not any(isinstance(h, logging.handlers.RotatingFileHandler)
+                                    for h in ul.handlers):
             ul.addHandler(file_handler)
     return logger
