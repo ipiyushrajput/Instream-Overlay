@@ -136,6 +136,31 @@ origin segments by themselves.
 **Segment size.** `OVERLAY_BITRATE_CAP=1` (the default, with or without S3) holds an overlaid
 segment to the bitrate its variant declares. Set `0` if overlays look too soft in busy scenes.
 
+### Transcoding speed
+
+An overlaid segment airs only if every variant is ready before its turn in the output playlist.
+`/tvpstudio/health` reports how that is going, over the last 300 transcodes:
+
+```json
+"transcode_timing": {"segments": 300, "fetch": 0.1, "wait": 2.0, "encode": 3.4, "upload": 0.1, "spare": 8.7}
+```
+
+Nine in ten took at most this many seconds to download, wait for an encoder, encode and upload.
+`spare` is the time left before air that nine in ten had at least; keep it above one segment
+length. The per-segment figures are in `/api/channels/<id>/debug`.
+
+| If this is high | Then |
+|---|---|
+| `wait` | More overlays at once than the CPU can carry: see *Capacity* in `INFRA_REQUEST.md` §1 |
+| `encode` | The CPU is too slow or shared with something else |
+| `fetch` | The channel's origin is slow |
+| `upload` | S3 is slow: check the bucket's region and the VPC gateway endpoint |
+
+- `OVERLAY_MAX_WORKERS`: leave empty for one transcode per core. An `.env` from an earlier
+  release has `6`; clear it.
+- `OVERLAY_FAST_GRAPH=0` goes back to the original, slower way of drawing overlays, should one
+  ever look wrong.
+
 ## 4. Installing
 
 On a fresh instance, as a user with sudo:

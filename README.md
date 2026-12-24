@@ -142,7 +142,8 @@ gitignored and must never be committed.
 | `PUBLIC_BASE_URL` | origin + base path | the address a **viewer** reaches; every manifest/segment URL is built from it. Set only to bypass nginx and the prefix |
 | `OVERLAY_BUFFER_SEGMENTS` | `6` | how far behind live we hold the output (the transcode headroom). **Must stay below the origin's window depth** — at or above it, the hold-back consumes the whole window and the output manifest comes back empty |
 | `OVERLAY_HEVC_EXTRA_BUFFER` | `3` | extra hold-back when the origin is HEVC (libx265 is heavier) |
-| `OVERLAY_MAX_WORKERS` | `6` | concurrent ffmpeg transcodes; enough to run all variants of a segment in parallel |
+| `OVERLAY_MAX_WORKERS` | one per CPU core | concurrent ffmpeg transcodes |
+| `OVERLAY_FAST_GRAPH` | `1` | draw overlays the cheap way, same picture; `0` = the original way |
 | `OVERLAY_HWACCEL` | `none` | `none` \| `qsv` \| `nvenc`; a failed hardware encode retries in software. Servers have no Quick Sync — keep `none` there |
 | `OVERLAY_ENCODER_PRESET` | `ultrafast` | x264/x265 preset for the squeezed overlay segments |
 | `OVERLAY_ENCODER_CRF` | `28` | encode quality for overlay segments |

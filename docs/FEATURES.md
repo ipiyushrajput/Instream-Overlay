@@ -127,7 +127,8 @@ Per channel, for the last hour, 6 hours, 24 hours or 7 days:
   missed, viewers, and a **proof** still from the aired segment (kept 30 days). Filter by
   Ran / Problems / Upcoming / All. **Export as CSV**, or open the **printable report**
   (print or save as PDF).
-- **Alerts**: missed segments (transcode late), overlays that never aired, drops, cut short by an
+- **Alerts**: missed segments (with the cause: slow origin, waiting for a free encoder,
+  transcode late or failed), overlays that never aired, drops, cut short by an
   ad break, failed transcodes, guide load failures. Set an **alert webhook** to have each one
   POSTed as JSON.
 

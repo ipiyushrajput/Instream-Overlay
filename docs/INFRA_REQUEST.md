@@ -98,7 +98,7 @@ The TV Plus STUDIO locations are one file, `/etc/nginx/snippets/tvpstudio.conf`,
 
 | Item | Requirement |
 |---|---|
-| Type | EC2, **compute-optimised**: `c6i.2xlarge` or `c7i.2xlarge` (8 vCPU / 16 GB). Overlay transcoding is CPU-bound — every variant of every overlaid segment is re-encoded in parallel |
+| Type | EC2, **compute-optimised**: `c6i.2xlarge` or `c7i.2xlarge` (8 vCPU / 16 GB). Overlay transcoding is CPU-bound — every variant of every overlaid segment is re-encoded in parallel. See *Capacity* below for HEVC |
 | Count | **Exactly one per environment.** Each channel's published playlist timeline lives in the backend's memory; two instances behind one target group would serve a player conflicting playlists and it would stall. Stickiness does not fix this (players are not browsers). |
 | OS | Ubuntu **24.04 LTS** (22.04 also works; Python 3.12 then comes from deadsnakes), x86-64 |
 | Disk | **100 GB gp3** root. Transcoded segments are kept 30 minutes, then swept; the health check reports degraded below 2 GB free |
@@ -107,6 +107,21 @@ The TV Plus STUDIO locations are one file, `/etc/nginx/snippets/tvpstudio.conf`,
 | Inbound | TCP 8070 from the ALB only; SSH/SSM for administration. Ports 8001, 8010, 8080 stay free for other apps |
 | Outbound | Unrestricted HTTPS/HTTP to the internet (§6) and the database |
 | Packages | Python **3.12**, Node 22, nginx **1.30.7** (from nginx.org, the same pin as StreamLens), ffmpeg, rsync, MySQL client — `deploy/prereqs-ubuntu.sh` installs them; `deploy/install.sh` installs the application |
+
+**Capacity.** Measured on 2.1 GHz Xeon vCPUs, for a channel with 1080p, 720p and 360p variants
+at 30 fps and a band overlay on screen without a break:
+
+| Channel codec | vCPUs in use while the overlay is on | On 8 vCPU | On 16 vCPU |
+|---|---|---|---|
+| H.264 | about 1.3 | 4 channels at once | 8 channels at once |
+| HEVC | about 4 | 1 channel at once | 2 channels at once |
+
+The channel counts are calculated from the measurements, leaving about a third of the CPU free.
+More variants or 50/60 fps cost proportionally more. Only channels with an overlay on screen
+count: the rest cost next to nothing.
+
+For HEVC overlays on **two channels at once, use a `c7i.4xlarge`** (16 vCPU / 32 GB). The
+2xlarge is enough for H.264 and for one HEVC channel at a time.
 
 ## 2. Load balancer (ALB)
 
@@ -202,7 +217,7 @@ players at CloudFront. Everything the application writes is under `tvpstudio/<en
 |---|---|
 | Health | ALB unhealthy-host alarm on `/tvpstudio/healthz`. Optionally a synthetic check on `/tvpstudio/health` that alerts (does not fail over) on `503` — its JSON names the failing dependency: `database`, `ffmpeg`, `ffprobe`, `s3` or `disk` |
 | Logs | CloudWatch agent shipping the journald unit **`tvpstudio-backend`**, `/var/log/tvpstudio/backend.log` (rotating, 5 × 5 MB) and `/var/log/nginx/tvpstudio-*.log`; 30-day retention |
-| Host | CPU (transcoding peaks during overlay windows), free disk on `/var/lib/tvpstudio`, memory (the service is capped at 6 GB) |
+| Host | CPU (transcoding peaks during overlay windows), free disk on `/var/lib/tvpstudio`, memory (the service is capped at 60 % of the machine's) |
 
 ## 6. Outbound network from the instance
 
