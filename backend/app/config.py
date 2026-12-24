@@ -181,6 +181,9 @@ ENCODER_CRF = _int("OVERLAY_ENCODER_CRF", 28)
 # with a few threads each so several variants can run in parallel without
 # oversubscribing the CPU.
 ENCODER_THREADS = _int("OVERLAY_ENCODER_THREADS", 1)
+# Prepare still art once per segment and use fixed positions while nothing moves: the same
+# picture for a half to a quarter of the CPU. 0 goes back to redoing both on every frame.
+FAST_GRAPH = _bool("OVERLAY_FAST_GRAPH", True)
 # Keep each overlaid segment within the bitrate its variant declares. Players choose a
 # quality from the declared figure, so a larger segment downloads slower than they planned.
 BITRATE_CAP = _bool("OVERLAY_BITRATE_CAP", True)

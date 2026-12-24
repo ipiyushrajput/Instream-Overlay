@@ -117,10 +117,10 @@ def _video_encoder(vp: VideoParams, use_hw: bool = True) -> list[str]:
     return args + _bitrate_cap(vp)
 
 
-def _layer_inputs(images: list, layers: list, seg_duration: float) -> tuple:
+def _layer_inputs(images: list, layers: list, seg_duration: float, fast: bool = False) -> tuple:
     """ffmpeg inputs for each layer's art, and the pads its video (and sound) arrive on.
 
-    A still image is looped. Motion art loops too, entered where this segment falls in
+    A still image is looped (with ``fast``, the filter graph repeats it). Motion art loops too, entered where this segment falls in
     the loop. When the segment runs past the end of the loop, the clip is opened twice
     (the rest of this loop, then from the start, looping) and joined with concat:
     ffmpeg's own -stream_loop does not wrap correctly after an -ss seek."""
@@ -131,7 +131,7 @@ def _layer_inputs(images: list, layers: list, seg_duration: float) -> tuple:
     k = 1
     for i, (image, ly) in enumerate(zip(images, layers)):
         if not getattr(ly, "motion", False):
-            inputs += ["-loop", "1", "-i", image]
+            inputs += ["-i", image] if fast else ["-loop", "1", "-i", image]
             art.append(f"[{k}:v]")
             aud.append(None)
             k += 1
@@ -159,15 +159,17 @@ def _layer_inputs(images: list, layers: list, seg_duration: float) -> tuple:
 
 def build_command(origin_url: str, images: list, vp: VideoParams, layers: list,
                   seg_duration: float, mux_offset: float,
-                  out_path: Path, use_hw: bool = True) -> list[str]:
+                  out_path: Path, use_hw: bool = True,
+                  fast: Optional[bool] = None) -> list[str]:
     """One ffmpeg run for one segment of one variant, compositing every layer
     that covers it (``images[i]`` is ``layers[i]``'s art). Each layer's own
     event_offset drives its easing/fade (may be negative); ``mux_offset`` (>=0)
     keeps consecutive segments of the same composition continuous in output PTS."""
-    inputs, art, aud, pre = _layer_inputs(images, layers, seg_duration)
+    fast = config.FAST_GRAPH if fast is None else fast
+    inputs, art, aud, pre = _layer_inputs(images, layers, seg_duration, fast)
     graphs = build_composite_filter(vp, layers, seg_duration,
                                     t_in=config.SQUEEZE_IN, t_out=config.SQUEEZE_OUT,
-                                    art_inputs=art)
+                                    art_inputs=art, fast=fast)
     if pre:
         graphs = ";".join(pre) + ";" + graphs
     maps = ["-map", "[outv]"]
@@ -213,12 +215,12 @@ async def _run_ffmpeg(cmd: list[str], tmp: Path, out_path: Path) -> tuple[bool, 
 
 async def transcode_segment(origin_url: str, images: list, vp: VideoParams,
                             layers: list, seg_duration: float, mux_offset: float,
-                            out_path: Path) -> tuple[bool, str]:
+                            out_path: Path, fast: Optional[bool] = None) -> tuple[bool, str]:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".tmp.ts")
     use_hw = config.HWACCEL in ("nvenc", "qsv")
     cmd = build_command(origin_url, images, vp, layers, seg_duration, mux_offset, tmp,
-                        use_hw=use_hw)
+                        use_hw=use_hw, fast=fast)
     ok, err = await _run_ffmpeg(cmd, tmp, out_path)
     if not ok and use_hw:
         # Hardware encode failed (missing/misconfigured GPU, unsupported params) —
@@ -226,7 +228,7 @@ async def transcode_segment(origin_url: str, images: list, vp: VideoParams,
         log.warning("HW encode (%s) failed for %s, retrying in software: %s",
                     config.HWACCEL, origin_url, err[-400:])
         cmd = build_command(origin_url, images, vp, layers, seg_duration, mux_offset,
-                            tmp, use_hw=False)
+                            tmp, use_hw=False, fast=fast)
         ok, err = await _run_ffmpeg(cmd, tmp, out_path)
     if not ok:
         log.warning("ffmpeg FAILED origin=%s\n  cmd: %s\n  stderr: %s",
