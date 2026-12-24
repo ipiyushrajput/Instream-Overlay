@@ -78,8 +78,20 @@ play the original segment. What happens to the rest of the overlay depends on it
 
 Every HLS ad-marker style is read: `EXT-X-CUE-OUT` / `-CONT` / `-IN`, `EXT-X-DATERANGE`
 (SCTE35-OUT/IN/CMD, interstitials), `EXT-X-SPLICEPOINT-SCTE35`, `EXT-X-SCTE35`, `EXT-OATCLS-SCTE35`.
-SCTE-35 payloads (base64 or hex) are decoded for durations. A break with no duration stays open
-until its CUE-IN (assumed at most 10 minutes). Discontinuities are not treated as breaks.
+SCTE-35 payloads (base64 or hex) are decoded for durations. Discontinuities are not treated as breaks.
+
+- A segment with `CUE-OUT-CONT` is in a break, whatever the declared length was.
+- `CUE-IN` ends the break, earlier or later than declared. After it, a new `CUE-OUT` or
+  `CUE-OUT-CONT` is a new break.
+- A `CUE-OUT` inside a break is one of its ads: it can make the break longer, never shorter. Ads
+  in a row with no `CUE-IN` between are one break.
+- A break with no duration stays open until its `CUE-IN`, or until `CUE-OUT-CONT` stops. With
+  neither, it is assumed to last 10 minutes.
+- Markers are read from the first quality, or from another one if only that has them.
+
+**A break seems to be missing?** `GET /api/channels/{cid}/ad-markers` lists every ad tag of the last
+two hours, how it was read, and the break it belongs to. A tag marked `not recognised` is a format
+the service does not know yet; it is also logged once.
 
 With **Keep overlays out of ad breaks** on (default, per channel):
 
@@ -162,6 +174,7 @@ playlist instead: a segment counts once per viewer when it is first listed to th
 | POST | `/api/rules/{id}/fire` | fire a rule now (API / webhook trigger) |
 | GET | `/api/epg/channels?url=` | channels and next programmes in an XMLTV guide |
 | GET | `/api/channels/{cid}/ad-breaks` | ad breaks seen (live and saved) |
+| GET | `/api/channels/{cid}/ad-markers` | every ad tag of the last 2 hours and how it was read |
 | GET | `/api/channels/{cid}/dashboard?hours=` | the tracking dashboard's data |
 | GET | `/api/channels/{cid}/as-run.csv?hours=` | the as-run log as CSV |
 | GET | `/api/channels/{cid}/alerts?hours=` | alerts |

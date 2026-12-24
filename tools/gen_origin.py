@@ -37,7 +37,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
 from app import scte35  # noqa: E402
 
 SEG_S = 6.0
-STYLES = ["cue_duration", "cue_bare", "daterange", "splicepoint", "scte35", "oatcls"]
+STYLES = ["cue_duration", "cue_bare", "daterange", "splicepoint", "scte35", "oatcls",
+          # Harder ones: two breaks in a row, ads signalled inside a break, and a break
+          # that runs longer than its CUE-OUT said.
+          "back_to_back", "nested", "overrun"]
 
 
 def build_ffmpeg_cmd(out: Path) -> list[str]:
@@ -105,6 +108,23 @@ def _break_tags(style: str, k: int, pos: int, length: int, pdt: str | None) -> l
                     f'ID="{3000 + k}",CUE-IN=YES']
         return [f'#EXT-X-SCTE35:CUE="{cue}",ID="{3000 + k}",CUE-OUT=CONT,'
                 f"DURATION={dur:.3f},ELAPSED={elapsed:.3f}"]
+    if style == "back_to_back":
+        half = max(1, length // 2)
+        n, at = (half, pos) if pos < half else (length - half, pos - half)
+        end = ["#EXT-X-CUE-IN"] if pos in (half, length) else []
+        if after:
+            return end
+        return end + ([f"#EXT-X-CUE-OUT:{n * SEG_S:.3f}"] if at == 0 else
+                      [f"#EXT-X-CUE-OUT-CONT:ElapsedTime={at * SEG_S:.3f},Duration={n * SEG_S:.3f}"])
+    if style == "nested":
+        ad = lambda t, d=None: "#EXT-OATCLS-SCTE35:" + scte35.b64(  # noqa: E731
+            scte35.encode_time_signal(t, d, event_id=5000 + k))
+        if after:
+            return [ad(0x31), ad(0x23)]
+        return ([ad(0x22, dur)] if first else [ad(0x31)]) + [ad(0x30, SEG_S)]
+    if style == "overrun":
+        return (["#EXT-X-CUE-OUT:3"] if first else ["#EXT-X-CUE-IN"] if after
+                else ["#EXT-X-CUE-OUT-CONT"])
     # oatcls
     cue = scte35.b64(scte35.encode_splice_insert(True, dur, event_id=4000 + k))
     if first:

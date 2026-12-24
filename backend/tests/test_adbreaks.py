@@ -98,13 +98,13 @@ def test_cue_out_with_duration_then_cue_in():
     assert b.end == T0 + timedelta(seconds=48)  # CUE-IN at 48 s agrees with the duration
 
 
-def test_earliest_end_wins():
+def test_an_in_beats_the_duration_and_the_longer_duration_wins():
     tr = BreakTracker("ch")
     tr.ingest(playlist(0, {2: ["#EXT-X-CUE-OUT:60"], 5: ["#EXT-X-CUE-IN"]}))
     assert tr.breaks[0].end == T0 + timedelta(seconds=30)   # IN before the 60 s ran out
     tr2 = BreakTracker("ch")
     tr2.ingest(playlist(0, {2: ["#EXT-X-CUE-OUT:12", "#EXT-X-CUE-OUT:DURATION=30"]}))
-    assert tr2.breaks[0].end == T0 + timedelta(seconds=24)  # two sources: the earlier end
+    assert tr2.breaks[0].end == T0 + timedelta(seconds=42)  # two sources: the later end
 
 
 def test_open_break_waits_for_cue_in_and_is_capped_meanwhile():

@@ -55,14 +55,20 @@ export default function ChannelConsole() {
     tick(); refreshOverlays(); refreshBreaks();
     const i1 = setInterval(tick, 5000);
     const i2 = setInterval(refreshOverlays, 6000);
-    const i3 = setInterval(refreshBreaks, 15000);
+    const i3 = setInterval(refreshBreaks, 5000);
     return () => { alive = false; clearInterval(i1); clearInterval(i2); clearInterval(i3); };
   }, [id]);
 
   useEffect(() => {
-    const ws = new WebSocket(wsUrl("/ws"));
-    wsRef.current = ws;
-    ws.onmessage = (ev) => {
+    let closed = false;
+    let retry = null;
+    const connect = () => {
+      const ws = new WebSocket(wsUrl("/ws"));
+      wsRef.current = ws;
+      ws.onmessage = onMessage;
+      ws.onclose = () => { if (!closed) retry = setTimeout(connect, 3000); };
+    };
+    const onMessage = (ev) => {
       try {
         const m = JSON.parse(ev.data);
         if (m.channel_id && m.channel_id !== id) return;
@@ -88,7 +94,8 @@ export default function ChannelConsole() {
         }
       } catch { /* */ }
     };
-    return () => ws.close();
+    connect();
+    return () => { closed = true; clearTimeout(retry); wsRef.current?.close(); };
   }, [id]);
 
   async function stop() {

@@ -34,6 +34,15 @@ TIME_SIGNAL = 0x06
 SEG_OUT = {0x22, 0x30, 0x32, 0x34, 0x36, 0x44, 0x46}
 SEG_IN = {0x23, 0x31, 0x33, 0x35, 0x37, 0x45, 0x47}
 
+# How much of a break a cue is about: one ad, a placement opportunity or ad block, or the
+# break. splice_insert and CUE-OUT/CUE-IN do not say, and count as the whole of it.
+AD, BLOCK, BREAK, WHOLE = 1, 2, 3, 9
+
+
+def _level(type_id: int) -> int:
+    return BREAK if type_id in (0x22, 0x23) else AD if 0x30 <= type_id <= 0x33 else BLOCK
+
+
 SEG_NAMES = {
     0x22: "break start", 0x23: "break end",
     0x30: "provider ad start", 0x31: "provider ad end",
@@ -85,6 +94,18 @@ class SpliceInfo:
             if seg.type_id in SEG_IN:
                 return ("in", None)
         return (None, None)
+
+
+    def cues(self) -> list:
+        """Every break start and end in the section, as (kind, seconds or None, level),
+        ends first: a message that does both ends one break and starts the next."""
+        if self.command == SPLICE_INSERT and not self.splice_cancelled \
+                and self.out_of_network is not None:
+            return [("out", self.break_duration_s, WHOLE) if self.out_of_network
+                    else ("in", None, WHOLE)]
+        live = [s for s in self.segmentations if not s.cancelled]
+        return ([("in", None, _level(s.type_id)) for s in live if s.type_id in SEG_IN]
+                + [("out", s.duration_s, _level(s.type_id)) for s in live if s.type_id in SEG_OUT])
 
 
 class _Bits:
@@ -231,6 +252,14 @@ def cue_of(payload: str) -> tuple:
         return decode(payload).cue()
     except Scte35Error:
         return (None, None)
+
+
+def cues_of(payload: str) -> list:
+    """Every (kind, duration, level) in a payload; empty if it cannot be decoded."""
+    try:
+        return decode(payload).cues()
+    except Scte35Error:
+        return []
 
 
 # --- encoding (simulator and tests) ------------------------------------------------

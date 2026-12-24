@@ -245,6 +245,7 @@ cd /opt/tvpstudio/backend && sudo -u tvpstudio .venv/bin/alembic downgrade -1
 | Restart | `sudo systemctl restart tvpstudio-backend` |
 | Health | `curl -s http://127.0.0.1:8070/tvpstudio/health` (JSON; `degraded` names the failing dependency) |
 | Per-segment diagnosis | `curl -s "http://127.0.0.1:8070/tvpstudio/api/channels/<id>/debug?variant_index=0"` |
+| An ad break is not shown | `curl -s "http://127.0.0.1:8070/tvpstudio/api/channels/<id>/ad-markers"` |
 | ffmpeg command per transcode | `OVERLAY_LOG_LEVEL=DEBUG` in `.env`, restart |
 | Nightly backup | `/etc/cron.d/tvpstudio-backup`: `25 2 * * * tvpstudio /opt/tvpstudio/deploy/backup.sh >> /var/log/tvpstudio/backup.log 2>&1` (set `BACKUP_S3_URI` to also copy to S3) |
 | Restore | `gunzip -c /var/backups/tvpstudio/tvpstudio-<stamp>.sql.gz \| mysql -h <rds> -u tvpstudio -p tvpstudio` |

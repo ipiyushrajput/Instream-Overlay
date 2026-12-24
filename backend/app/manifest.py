@@ -17,6 +17,7 @@ Two rewrites happen here:
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -109,6 +110,7 @@ class MediaPlaylist:
     segments: list = field(default_factory=list)
     endlist: bool = False
     header_extra: list = field(default_factory=list)  # verbatim playlist-level passthrough tags
+    synthetic_pdt: bool = False   # the origin has no PROGRAM-DATE-TIME; ours was made up
 
 
 def parse_attributes(line: str) -> dict:
@@ -180,6 +182,14 @@ def render_master(master: MasterPlaylist, child_url_for) -> str:
 
 # --- media -----------------------------------------------------------------
 
+def _whole(line: str, default: int) -> int:
+    """The number after a tag's colon. Some packagers write "6.0", or nothing useful."""
+    try:
+        return math.ceil(float(line.split(":", 1)[1]))
+    except (ValueError, OverflowError):
+        return default
+
+
 def parse_media(text: str, base_url: str) -> MediaPlaylist:
     pl = MediaPlaylist()
     lines = text.splitlines()
@@ -197,14 +207,14 @@ def parse_media(text: str, base_url: str) -> MediaPlaylist:
         if line == "#EXTM3U":
             continue
         elif line.startswith("#EXT-X-VERSION:"):
-            pl.version = int(line.split(":", 1)[1])
+            pl.version = _whole(line, pl.version)
         elif line.startswith("#EXT-X-TARGETDURATION:"):
-            pl.target_duration = int(line.split(":", 1)[1])
+            pl.target_duration = _whole(line, pl.target_duration)
         elif line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
-            pl.media_sequence = int(line.split(":", 1)[1])
+            pl.media_sequence = _whole(line, 0)
             seq = pl.media_sequence
         elif line.startswith("#EXT-X-DISCONTINUITY-SEQUENCE:"):
-            pl.discontinuity_sequence = int(line.split(":", 1)[1])
+            pl.discontinuity_sequence = _whole(line, 0)
         elif line == "#EXT-X-DISCONTINUITY":
             pending_disc = True
         elif line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):

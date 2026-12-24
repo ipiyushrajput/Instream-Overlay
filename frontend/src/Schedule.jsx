@@ -48,14 +48,15 @@ export default function Schedule({ channelId, overlays, breaks, status, onChange
     return () => ro.disconnect();
   }, []);
 
-  const left = anchor ?? now - span * 60000 * 0.15;
+  const outEdge = status?.output_edge_pdt ? t0(status.output_edge_pdt) : null;
+  // The stream's own clock: overlays and ad breaks are timed by it, and it need not agree
+  // with this computer's.
+  const streamNow = outEdge ? outEdge + (now - (status?._at || now)) : now;
+  const left = anchor ?? streamNow - span * 60000 * 0.15;
   const right = left + span * 60000;
   const pxPerMs = width / (right - left);
   const x = (ms) => (ms - left) * pxPerMs;
-  const outEdge = status?.output_edge_pdt ? t0(status.output_edge_pdt) : null;
   const earliest = status?.earliest_start_pdt ? t0(status.earliest_start_pdt) : null;
-  // The output edge is what viewers see; the wall clock runs a little ahead of it.
-  const streamNow = outEdge ? outEdge + (now - (status?._at || now)) : now;
 
   const items = useMemo(() => overlays
     .filter((o) => o.outcome !== "dropped")

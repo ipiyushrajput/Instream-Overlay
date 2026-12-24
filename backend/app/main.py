@@ -20,7 +20,7 @@ from fastapi import Response
 from fastapi.responses import FileResponse, PlainTextResponse
 
 from . import adpolicy, automation, config, db, epg, manifest, retention, storage
-from .adbreaks import AdBreak, BreakTracker
+from .adbreaks import AdBreak, BreakTracker, is_ad_like
 from . import codecs as _codecs
 from .codecs import (ANIMATIONS, LOGO_CORNERS, Layer, SQUEEZE_TYPES, layer_order,
                      video_params_from_variant)
@@ -86,8 +86,12 @@ def _reconstruct_seg_url(template: str, seq: int) -> Optional[str]:
     return template[:m.start(1)] + str(seq).zfill(width) + m.group(2)
 
 
-# Per-channel ad breaks, read from variant 0's playlist markers.
+# Per-channel ad breaks, read from one variant's playlist markers: the first, unless only
+# another one carries them.
 _trackers: dict[str, BreakTracker] = {}
+_ad_variant: dict[str, int] = {}
+_ad_searched: dict[str, float] = {}
+AD_SEARCH_INTERVAL = 30.0
 
 
 def _tracker(channel_id: str) -> BreakTracker:
@@ -107,6 +111,11 @@ def _tracker(channel_id: str) -> BreakTracker:
         t.breaks.sort(key=lambda b: b.start)
         t._n = len(t.breaks)
     return t
+
+
+def _forget_ads(channel_id: str) -> None:
+    for d in (_trackers, _ad_variant, _ad_searched):
+        d.pop(channel_id, None)
 
 
 def _drop_timelines(channel_id: str) -> None:
@@ -135,6 +144,7 @@ def _ensure_pdt(channel_id: str, pl) -> bool:
         return True
     if not pl.segments:
         return False
+    pl.synthetic_pdt = True
     synth = _synth_pdt.setdefault(channel_id, {})
     running = None
     for seg in pl.segments:
@@ -476,7 +486,7 @@ async def update_channel(channel_id: str, req: UpdateChannelRequest):
         ch.master_other_lines = other
         ch.renditions = renditions
         _drop_timelines(channel_id)
-        _trackers.pop(channel_id, None)
+        _forget_ads(channel_id)
     store.update_channel(ch)
     log.info("updated channel=%s name=%s", channel_id, ch.name)
     return ch
@@ -497,7 +507,7 @@ async def channel_status(channel_id: str):
     tracker = _tracker(channel_id)
     out_edge = datetime.fromisoformat(window["output_edge_pdt"])
     on_air_break = tracker.covering(out_edge)
-    upcoming = [b for b in tracker.breaks if b.start > out_edge]
+    upcoming = sorted((b for b in tracker.breaks if b.start > out_edge), key=lambda b: b.start)
     return {
         "protect_ad_breaks": ch.protect_ad_breaks,
         "ad_guard_seconds": ch.ad_guard_seconds,
@@ -1312,12 +1322,29 @@ async def list_ad_breaks(channel_id: str, hours: float = 24.0):
     ones from the database."""
     if not store.get_channel(channel_id):
         raise HTTPException(404, "channel not found")
-    live = {b.id: b.to_dict() for b in _tracker(channel_id).breaks}
+    tracker = _tracker(channel_id)
+    live = {b.id: b.to_dict() for b in tracker.breaks}
+    known_from = tracker.since
     since = datetime.now(timezone.utc) - timedelta(hours=max(0.1, min(hours, 24 * 31)))
     for row in db.load_ad_breaks(channel_id, since=since):
-        live.setdefault(row["id"], {**row, "open": row["end"] is None,
-                                    "effective_end": row["end"]})
+        start = _parse_pdt(row["start"])
+        if row["id"] in live or start is None or (known_from and start >= known_from):
+            continue   # the tracker's own picture is the current one
+        end = row["end"] or (start + timedelta(seconds=tracker.max_open)).isoformat()
+        live[row["id"]] = {**row, "open": row["end"] is None, "effective_end": end}
     return sorted(live.values(), key=lambda b: b["start"], reverse=True)
+
+
+@app.get("/api/channels/{channel_id}/ad-markers")
+async def list_ad_markers(channel_id: str):
+    """Every ad-like tag the origin sent in the last two hours, how it was read and the
+    break its segment is in: the place to look when a break seems to be missing."""
+    if not store.get_channel(channel_id):
+        raise HTTPException(404, "channel not found")
+    tracker = _tracker(channel_id)
+    return {"channel_id": channel_id, "variant_index": _ad_variant.get(channel_id, 0),
+            "ad_breaks": [b.to_dict() for b in tracker.breaks],
+            "markers": tracker.markers()}
 
 
 # --- tracking dashboard -------------------------------------------------------
@@ -1586,7 +1613,7 @@ def _teardown_processing(ch: Channel) -> None:
         _origin_cache.pop(v.origin_uri, None)
         _origin_locks.pop(v.origin_uri, None)
     _drop_timelines(ch.id)
-    _trackers.pop(ch.id, None)
+    _forget_ads(ch.id)
 
 
 @app.post("/api/channels/{channel_id}/stop", response_model=Channel)
@@ -2179,10 +2206,36 @@ async def _take_proof(ch: Channel, output_edge: datetime) -> None:
         break
 
 
+async def _ad_playlist(ch: Channel, tracker: BreakTracker, pl0):
+    """The media playlist to read ad markers from. While the first variant has none, the
+    others are looked at now and then, and the one that has them is used from then on."""
+    vi = _ad_variant.get(ch.id, 0)
+    if vi and vi < len(ch.variants):
+        try:
+            return await _channel_media(ch.id, ch.variants[vi].origin_uri, fresh=True)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("ad markers: v%s of ch=%s unavailable: %s", vi, ch.id, exc)
+            return pl0
+    has = lambda pl: any(is_ad_like(t) for s in pl.segments for t in s.tags)  # noqa: E731
+    now = time.monotonic()
+    if (len(ch.variants) < 2 or tracker.has_markers or has(pl0)
+            or now - _ad_searched.get(ch.id, -AD_SEARCH_INTERVAL) < AD_SEARCH_INTERVAL):
+        return pl0
+    _ad_searched[ch.id] = now
+    others = await asyncio.gather(
+        *(_channel_media(ch.id, v.origin_uri) for v in ch.variants[1:]), return_exceptions=True)
+    for i, pl in enumerate(others, start=1):
+        if not isinstance(pl, BaseException) and has(pl):
+            log.info("ad markers of ch=%s are read from variant %d; the first has none", ch.id, i)
+            _ad_variant[ch.id] = i
+            return pl
+    return pl0
+
+
 async def _prewarm_channel(ch: Channel) -> None:
     """Per channel, every tick:
 
-    1. read ad markers from variant 0's playlist;
+    1. read ad markers;
     2. create automation occurrences that are coming up;
     3. move overlays out of ad breaks (delay / end early + replay);
     4. queue overlay transcodes for EVERY variant as soon as a covered origin
@@ -2195,7 +2248,7 @@ async def _prewarm_channel(ch: Channel) -> None:
     except Exception as exc:  # noqa: BLE001
         log.debug("prewarm origin fetch failed ch=%s v0: %s", ch.id, exc)
         return
-    for b in tracker.ingest(pl0):
+    for b in tracker.ingest(await _ad_playlist(ch, tracker, pl0)):
         db.upsert_ad_break(ch.id, b)
         await _broadcast({"type": "ad_break", "channel_id": ch.id, "ad_break": b.to_dict()})
     origin_edge = _live_edge_pdt(pl0)
