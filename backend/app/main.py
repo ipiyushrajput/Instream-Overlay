@@ -154,9 +154,10 @@ def _ensure_pdt(channel_id: str, pl) -> bool:
     return True
 
 
-async def _channel_media(channel_id: str, origin_uri: str):
-    """Fetch + parse a channel's origin media playlist, with PDT ensured."""
-    text = await _fetch_origin_cached(app.state.http, origin_uri)
+async def _channel_media(channel_id: str, origin_uri: str, fresh: bool = False):
+    """Fetch + parse a channel's origin media playlist, with PDT ensured. ``fresh`` skips
+    the cache, so a new segment is seen at once."""
+    text = await _fetch_origin_cached(app.state.http, origin_uri, 0.0 if fresh else None)
     pl = manifest.parse_media(text, origin_uri)
     _ensure_pdt(channel_id, pl)
     return pl
@@ -170,15 +171,18 @@ _origin_locks: dict[str, asyncio.Lock] = {}
 ORIGIN_CACHE_TTL = 1.5
 
 
-async def _fetch_origin_cached(http: httpx.AsyncClient, url: str) -> str:
+async def _fetch_origin_cached(http: httpx.AsyncClient, url: str,
+                               max_age: Optional[float] = None) -> str:
+    max_age = ORIGIN_CACHE_TTL if max_age is None else max_age
     now = time.monotonic()
     hit = _origin_cache.get(url)
-    if hit and now - hit[0] < ORIGIN_CACHE_TTL:
+    if hit and now - hit[0] < max_age:
         return hit[1]
     lock = _origin_locks.setdefault(url, asyncio.Lock())
     async with lock:
         hit = _origin_cache.get(url)
-        if hit and time.monotonic() - hit[0] < ORIGIN_CACHE_TTL:
+        # (Fetched by someone else while this call waited for the lock: new enough.)
+        if hit and (hit[0] >= now or time.monotonic() - hit[0] < max_age):
             return hit[1]
         resp = await http.get(url)
         resp.raise_for_status()
@@ -2095,11 +2099,12 @@ def _materialize_rules(ch: Channel, earliest: datetime, force: bool = False) -> 
 
 
 _proof_tried: set = set()
+_proof_tasks: dict[str, asyncio.Task] = {}
 
 
 async def _check_delivery(ch: Channel, output_edge: datetime) -> None:
-    """Alert on overlays whose window has passed without airing, and grab a proof
-    still for overlays that have aired (one per tick, from the aired segment)."""
+    """Alert on overlays whose window has passed without airing, and start taking a proof
+    still for overlays that have aired."""
     grace = timedelta(seconds=10)
     for o in store.overlays_for_channel(ch.id):
         if (o.enabled and o.outcome is None and o.end_pdt + grace < output_edge
@@ -2110,6 +2115,14 @@ async def _check_delivery(ch: Channel, output_edge: datetime) -> None:
                                  f"{o.start_pdt.isoformat(timespec='seconds')} - "
                                  f"{o.end_pdt.isoformat(timespec='seconds')} never aired",
                                  overlay_id=o.id)
+    # In the background: it runs ffmpeg and may wait on S3, and new segments must not.
+    task = _proof_tasks.get(ch.id)
+    if task is None or task.done():
+        _proof_tasks[ch.id] = asyncio.create_task(_take_proof(ch, output_edge))
+
+
+async def _take_proof(ch: Channel, output_edge: datetime) -> None:
+    """A proof still for one overlay that has aired without one, from the aired segment."""
     for r in tracking.for_channel(ch.id):
         if r.proof or not r.aired or r.overlay_id in _proof_tried:
             continue
@@ -2164,7 +2177,7 @@ async def _prewarm_channel(ch: Channel) -> None:
     """
     tracker = _tracker(ch.id)
     try:
-        pl0 = await _channel_media(ch.id, ch.variants[0].origin_uri)
+        pl0 = await _channel_media(ch.id, ch.variants[0].origin_uri, fresh=True)
     except Exception as exc:  # noqa: BLE001
         log.debug("prewarm origin fetch failed ch=%s v0: %s", ch.id, exc)
         return
@@ -2191,11 +2204,12 @@ async def _prewarm_channel(ch: Channel) -> None:
     if not overlays:
         return
     breaks = tracker.breaks if ch.protect_ad_breaks else []
-    for vi, variant in enumerate(ch.variants):
-        try:
-            pl = pl0 if vi == 0 else await _channel_media(ch.id, variant.origin_uri)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("prewarm origin fetch failed ch=%s v%s: %s", ch.id, vi, exc)
+    rest = await asyncio.gather(
+        *(_channel_media(ch.id, v.origin_uri, fresh=True) for v in ch.variants[1:]),
+        return_exceptions=True)
+    for vi, (variant, pl) in enumerate(zip(ch.variants, [pl0, *rest])):
+        if isinstance(pl, BaseException):
+            log.debug("prewarm origin fetch failed ch=%s v%s: %s", ch.id, vi, pl)
             continue
         vp = variant_video_params(variant)
         for seg in pl.segments:
@@ -2208,14 +2222,26 @@ async def _prewarm_channel(ch: Channel) -> None:
 
 
 async def _prewarm_loop() -> None:
-    while True:
+    """Look at every active channel each tick, each in a task of its own: one slow origin
+    must not hold up the others. A channel still busy from the last tick is left alone."""
+    running: dict[str, asyncio.Task] = {}
+
+    async def one(ch: Channel) -> None:
         try:
-            for ch in store.list_channels():
-                if ch.status == "active" and ch.variants:
-                    await _prewarm_channel(ch)
+            await _prewarm_channel(ch)
         except Exception as exc:  # noqa: BLE001
-            log.debug("prewarm loop error: %s", exc)
-        await asyncio.sleep(config.PREWARM_INTERVAL)
+            log.warning("prewarm failed ch=%s: %s", ch.id, exc)
+
+    try:
+        while True:
+            running = {cid: t for cid, t in running.items() if not t.done()}
+            for ch in store.list_channels():
+                if ch.status == "active" and ch.variants and ch.id not in running:
+                    running[ch.id] = asyncio.create_task(one(ch))
+            await asyncio.sleep(config.PREWARM_INTERVAL)
+    finally:
+        for t in running.values():
+            t.cancel()
 
 
 async def _retention_loop() -> None:
