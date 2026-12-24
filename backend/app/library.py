@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from . import config, db
+from . import config, db, storage
 from .codecs import POCKETS, SQUEEZE_TYPES
 
 log = logging.getLogger("overlay.library")
@@ -129,7 +129,8 @@ class Library:
                 "has_audio": False, "poster": None,
             }
         for aid, row in rows.items():
-            if (config.UPLOAD_DIR / row["filename"]).exists():
+            # With S3 on the local file is only a cache, fetched when it is needed.
+            if storage.enabled() or (config.UPLOAD_DIR / row["filename"]).exists():
                 self._assets[aid] = row
             else:
                 log.warning("library asset %s lost its file %s", aid, row["filename"])
@@ -193,6 +194,16 @@ class Library:
             "sha256": digest, "builtin": False, "is_default": False,
             "created_at": datetime.now(timezone.utc).isoformat(), **extra,
         }
+        if storage.enabled():
+            names = [n for n in (filename, extra.get("poster")) if n]
+            try:
+                for n in names:
+                    storage.put_art(n)
+            except storage.StorageError as exc:
+                for n in names:
+                    (config.UPLOAD_DIR / n).unlink(missing_ok=True)
+                log.warning("%s", exc)
+                raise LibraryError("the file could not be saved to S3, try again") from None
         with self._lock:
             self._assets[aid] = row
         db.upsert_asset(row)
@@ -220,6 +231,13 @@ class Library:
                 db.upsert_asset(row)
         return a
 
+    def fetch_missing(self) -> None:
+        """Bring the local art cache up to date from S3 (after a move to a new server)."""
+        for a in list(self._assets.values()):
+            for name in (a["filename"], a.get("poster")):
+                if name and not storage.ensure_art(name):
+                    log.warning("library asset %s: %s is not in S3", a["id"], name)
+
     def delete(self, asset_id: str) -> dict:
         a = self._assets.get(asset_id)
         if a is None:
@@ -237,6 +255,10 @@ class Library:
         (config.UPLOAD_DIR / a["filename"]).unlink(missing_ok=True)
         if a.get("poster"):
             (config.UPLOAD_DIR / a["poster"]).unlink(missing_ok=True)
+        if storage.enabled():
+            for n in (a["filename"], a.get("poster")):
+                if n:
+                    storage.submit(storage.delete_art, n)
         return a
 
 

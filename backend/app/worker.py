@@ -17,7 +17,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
-from . import config
+from . import config, storage
 from .codecs import VideoParams
 from .transcode import transcode_segment
 
@@ -72,6 +72,8 @@ class TranscodePool:
         self._queue: asyncio.Queue[Job] = asyncio.Queue()
         self._status: dict[tuple, JobStatus] = {}
         self._errors: dict[tuple, str] = {}
+        # Where a segment uploaded to S3 is fetched from (empty on local disk).
+        self._urls: dict[tuple, str] = {}
         # When each key was last touched, so finished work can be forgotten.
         self._seen: dict[tuple, float] = {}
         self._tasks: list[asyncio.Task] = []
@@ -102,6 +104,7 @@ class TranscodePool:
         for key in stale:
             self._status.pop(key, None)
             self._errors.pop(key, None)
+            self._urls.pop(key, None)
             self._seen.pop(key, None)
         if stale:
             log.info("pruned %d settled transcode record(s); %d tracked",
@@ -144,6 +147,11 @@ class TranscodePool:
                  seq: int) -> Optional[str]:
         return self._errors.get((channel_id, variant_index, overlay_id, seq))
 
+    def url_of(self, channel_id: str, variant_index: int, overlay_id: str,
+               seq: int) -> Optional[str]:
+        """The CDN address of a READY segment, or None when S3 is off."""
+        return self._urls.get((channel_id, variant_index, overlay_id, seq))
+
     def segment_path(self, channel_id: str, variant_index: int, overlay_id: str,
                      seq: int) -> Path:
         return _out_path(channel_id, variant_index, overlay_id, seq)
@@ -157,7 +165,8 @@ class TranscodePool:
         if st is not None:
             return st
         out = _out_path(*job.key)
-        if out.exists() and out.stat().st_size > 0:
+        # (With S3 on, a file here is one still waiting to be uploaded, never a result.)
+        if not storage.enabled() and out.exists() and out.stat().st_size > 0:
             self._set(job.key, JobStatus.READY)
             return JobStatus.READY
         self._set(job.key, JobStatus.PENDING)
@@ -181,6 +190,18 @@ class TranscodePool:
             "error": error[:300],
         })
 
+    async def _store(self, job: Job, out: Path) -> tuple[bool, str]:
+        """Upload a finished segment and drop the local file, whatever happens. The
+        segment is only READY after this, so no playlist can name a missing object."""
+        try:
+            self._urls[job.key] = await asyncio.to_thread(storage.put_segment, out, *job.key)
+            return True, ""
+        except storage.StorageError as exc:
+            log.warning("seq=%s overlay=%s: %s", job.seq, job.overlay_id, exc)
+            return False, str(exc)
+        finally:
+            out.unlink(missing_ok=True)
+
     async def _run(self) -> None:
         while True:
             job = await self._queue.get()
@@ -192,16 +213,22 @@ class TranscodePool:
                      job.overlay_type, _now_iso())
             try:
                 out = _out_path(*job.key)
+                if storage.enabled():
+                    for image in job.images:
+                        if not Path(image).exists():
+                            await asyncio.to_thread(storage.ensure_art, image)
                 ok, err = await transcode_segment(
                     job.origin_url, job.images, job.vp, job.layers,
                     job.seg_duration, job.mux_offset, out)
                 ms = int((time.monotonic() - started) * 1000)
+                size = out.stat().st_size if ok and out.exists() else 0
+                if ok and storage.enabled():
+                    ok, err = await self._store(job, out)
                 queued = self._queued_at.pop(job.key, started)
                 if ok:
                     self._durations.setdefault(job.channel_id, deque(maxlen=60)).append(
                         time.monotonic() - queued)
                     self._set(job.key, JobStatus.READY)
-                    size = out.stat().st_size if out.exists() else 0
                     log.info("transcode DONE    ch=%s v%s seq=%s overlay=%s in %dms "
                              "(%d bytes) at=%s", job.channel_id, job.variant_index,
                              job.seq, job.overlay_id, ms, size, _now_iso())

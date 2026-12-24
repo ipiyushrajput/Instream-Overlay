@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi import Response
 from fastapi.responses import FileResponse, PlainTextResponse
 
-from . import adpolicy, automation, config, db, epg, manifest, retention
+from . import adpolicy, automation, config, db, epg, manifest, retention, storage
 from .adbreaks import AdBreak, BreakTracker
 from . import codecs as _codecs
 from .codecs import (ANIMATIONS, LOGO_CORNERS, Layer, SQUEEZE_TYPES, layer_order,
@@ -271,6 +271,8 @@ async def lifespan(app: FastAPI):
     db.init()
     store.load_from_db()
     library.load()
+    if storage.enabled():
+        storage.submit(library.fetch_missing)
     tracking.load()
     tracking.notify = _notify_alert
     app.state.http = httpx.AsyncClient(timeout=config.ORIGIN_TIMEOUT,
@@ -605,6 +607,8 @@ async def preview_asset(asset_id: str, channel_id: Optional[str] = None,
                     source = pl.segments[-1].uri
             except Exception as exc:  # noqa: BLE001 — fall back to the test pattern
                 log.info("preview: origin unavailable for %s: %s", channel_id, exc)
+    await _fetch_art(a["filename"])
+    await _fetch_art(a.get("poster"))
     try:
         jpg = await render_preview(a, source, width, height, options)
     except LibraryError as exc:
@@ -626,6 +630,29 @@ async def list_default_overlays():
     return out
 
 
+async def _fetch_art(filename: Optional[str]) -> None:
+    """With S3 on, bring back overlay art that this server's local cache has lost."""
+    if not filename or not storage.enabled() or (config.UPLOAD_DIR / Path(filename).name).exists():
+        return
+    try:
+        await asyncio.to_thread(storage.ensure_art, filename)
+    except storage.StorageError as exc:
+        log.warning("%s", exc)
+        raise HTTPException(503, "The image store can't be reached, try again")
+
+
+async def _keep_art(filename: str) -> None:
+    """With S3 on, save newly uploaded art there; the local copy is only a cache."""
+    if not storage.enabled():
+        return
+    try:
+        await asyncio.to_thread(storage.put_art, filename)
+    except storage.StorageError as exc:
+        (config.UPLOAD_DIR / filename).unlink(missing_ok=True)
+        log.warning("%s", exc)
+        raise HTTPException(503, "The image store can't be reached, try again")
+
+
 @app.post("/api/overlays/upload")
 async def upload_overlay(file: UploadFile = File(...)):
     """A one-off image outside the library (older clients). It is still decoded and
@@ -639,6 +666,7 @@ async def upload_overlay(file: UploadFile = File(...)):
         await asyncio.to_thread(validate_and_store, _ADHOC_SPEC, data, config.UPLOAD_DIR / name)
     except LibraryError as exc:
         raise HTTPException(422, str(exc))
+    await _keep_art(name)
     return {"image_filename": name, "url": f"{config.PUBLIC_BASE_URL}/uploads/{name}"}
 
 
@@ -660,11 +688,13 @@ async def overlay_from_url(payload: dict):
                                 config.UPLOAD_DIR / name)
     except LibraryError as exc:
         raise HTTPException(422, str(exc))
+    await _keep_art(name)
     return {"image_filename": name, "url": f"{config.PUBLIC_BASE_URL}/uploads/{name}"}
 
 
 @app.get("/uploads/{filename}")
 async def serve_upload(filename: str):
+    await _fetch_art(filename)
     path = config.UPLOAD_DIR / Path(filename).name
     if not path.exists():
         raise HTTPException(404, "not found")
@@ -735,6 +765,8 @@ def _type_options(overlay_type: str, options: Optional[dict], filename: str,
         if not path.exists():
             segno.make(opts["url"], error="m").save(str(path), scale=20, border=2,
                                                     dark="#000", light="#fff")
+            if storage.enabled():
+                storage.submit(storage.put_art, name)
         return opts, name, None
     return opts, filename, asset_id
 
@@ -885,6 +917,7 @@ async def create_overlay(req: CreateOverlayRequest):
     ch = store.get_channel(req.channel_id)
     if not ch or not ch.variants:
         raise HTTPException(404, "channel not found")
+    await _fetch_art(req.image_filename)
     filename, asset_id = _resolve_art(req.overlay_type.value, req.asset_id, req.image_filename)
     options, filename, asset_id = _type_options(req.overlay_type.value, req.options, filename, asset_id)
     start, end = _aware(req.start_pdt), _aware(req.end_pdt)
@@ -912,6 +945,7 @@ async def create_overlay_relative(req: CreateOverlayRelativeRequest):
     ch = store.get_channel(req.channel_id)
     if not ch or not ch.variants:
         raise HTTPException(404, "channel not found")
+    await _fetch_art(req.image_filename)
     filename, asset_id = _resolve_art(req.overlay_type.value, req.asset_id, req.image_filename)
     options, filename, asset_id = _type_options(req.overlay_type.value, req.options, filename, asset_id)
     window = await _schedule_window(ch)
@@ -958,6 +992,7 @@ async def update_overlay(overlay_id: str, req: UpdateOverlayRequest):
         end = start + (o.end_pdt - o.start_pdt)   # moving keeps the duration
     _validate_window(ch, o.overlay_type.value, start, end, window, exclude_id=o.id)
     if req.asset_id or req.image_filename:
+        await _fetch_art(req.image_filename)
         o.image_filename, o.asset_id = _resolve_art(o.overlay_type.value, req.asset_id,
                                                     req.image_filename)
     if req.options is not None:
@@ -1325,7 +1360,7 @@ def _as_run_row(oid: str, typ: str, rec: Optional[dict], outcome: str, extra: di
         "on_air_seconds": round(sum((v[1] or 0) for v in aired.values()), 2),
         "segments_aired": len(aired), "segments_skipped": len(rec.get("skipped") or []),
         "requests": rec.get("requests") or 0, "viewers": len(rec.get("sessions") or []),
-        "proof": bool(rec.get("proof")) and proof_path(oid).exists(),
+        "proof": bool(rec.get("proof")) and (storage.enabled() or proof_path(oid).exists()),
         **extra,
     }
 
@@ -1449,9 +1484,17 @@ async def as_run_csv(channel_id: str, hours: float = 24.0):
 @app.get("/api/overlays/{overlay_id}/proof.jpg")
 async def overlay_proof(overlay_id: str):
     path = proof_path(overlay_id)
-    if not path.exists():
-        raise HTTPException(404, "no proof captured for this overlay")
-    return FileResponse(path, media_type="image/jpeg")
+    if path.exists():
+        return FileResponse(path, media_type="image/jpeg")
+    if storage.enabled():
+        try:
+            still = await asyncio.to_thread(storage.get_proof, overlay_id)
+        except storage.StorageError as exc:
+            log.warning("%s", exc)
+            raise HTTPException(503, "The image store can't be reached, try again")
+        if still:
+            return Response(still, media_type="image/jpeg")
+    raise HTTPException(404, "no proof captured for this overlay")
 
 
 @app.get("/api/channels/{channel_id}/alerts")
@@ -2032,7 +2075,7 @@ _proof_tried: set = set()
 
 async def _check_delivery(ch: Channel, output_edge: datetime) -> None:
     """Alert on overlays whose window has passed without airing, and grab a proof
-    still for overlays that have aired (one per tick, from an on-disk segment)."""
+    still for overlays that have aired (one per tick, from the aired segment)."""
     grace = timedelta(seconds=10)
     for o in store.overlays_for_channel(ch.id):
         if (o.enabled and o.outcome is None and o.end_pdt + grace < output_edge
@@ -2063,15 +2106,25 @@ async def _check_delivery(ch: Channel, output_edge: datetime) -> None:
         if seq is None:
             continue   # the right segment has not aired yet
         _, dur, comp = r.aired[seq]
-        f = pool.segment_path(ch.id, 0, comp, seq)
-        if not f.exists():
+        url = pool.url_of(ch.id, 0, comp, seq)   # set when the segment went to S3
+        f = (config.SEGMENT_DIR / f"proof-{r.overlay_id}.ts" if storage.enabled()
+             else pool.segment_path(ch.id, 0, comp, seq))
+        if not (url if storage.enabled() else f.exists()):
             # Not written yet for the newest seq, or already swept: try once more later.
             if output_edge - (r.air_window()[1] or output_edge) > timedelta(minutes=5):
                 _proof_tried.add(r.overlay_id)
             continue
         _proof_tried.add(r.overlay_id)
-        if await capture_proof(f, r.overlay_id, offset_s=off):
-            tracking.mark(r.overlay_id, proof=True)
+        try:
+            if url and not await asyncio.to_thread(storage.fetch_segment, url, f):
+                break
+            if await capture_proof(f, r.overlay_id, offset_s=off):
+                tracking.mark(r.overlay_id, proof=True)
+        except storage.StorageError as exc:
+            log.warning("proof still for %s: %s", r.overlay_id, exc)
+        finally:
+            if url:
+                f.unlink(missing_ok=True)
         break
 
 
@@ -2227,14 +2280,16 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
         # #EXT-X-DISCONTINUITY lands on the same segment everywhere.
         decided = store.record_seq_decision(channel_id, seg.seq,
                                             cid if ready else None)
-        if decided is not None:
+        uri = segment_path(channel_id, variant_index, decided, seg.seq) if decided else None
+        if decided is not None and storage.enabled():
+            uri = pool.url_of(channel_id, variant_index, decided, seg.seq)
+        if uri is not None:
             for oid in store.comp_members(decided):
                 store.mark_injected(oid, seg.seq)
                 o = store.get_overlay(oid)
                 if o is not None:
                     tracking.aired(o, seg.seq, seg.pdt, seg.duration or 0.0, decided)
-            rel = segment_path(channel_id, variant_index, decided, seg.seq)
-            return ("overlay", rel, decided)
+            return ("overlay", uri, decided)
         if not in_break:
             _log_skip(channel_id, cid, seg.seq, nready, len(ch.variants))
             for o in members:
@@ -2264,6 +2319,11 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
     prefix = f"{config.PUBLIC_PATH}/segment/"
     sid = re.sub(r"[^A-Za-z0-9_-]", "", session_id)[:64]
     text = "\n".join(f"{ln}?s={sid}" if ln.startswith(prefix) else ln for ln in text.split("\n"))
+    if storage.enabled():
+        # The CDN delivers the segments, so count them as they are offered instead.
+        listed = [(d.seq, d.overlay_id) for d in tl.frozen.values() if d.kind == "overlay"]
+        for _, comp in tracking.offered(channel_id, sid, tl.max_frozen_seq, listed):
+            tracking.hit(store.comp_members(comp), variant_index, sid)
     return PlainTextResponse(text, media_type="application/vnd.apple.mpegurl")
 
 
@@ -2361,6 +2421,10 @@ async def health(response: Response):
             "required": True,
             "detail": found or f"{getattr(config, attr)} not found on PATH",
         }
+
+    if storage.enabled():
+        s3_ok, s3_detail = await asyncio.to_thread(storage.ping)
+        checks["s3"] = {"ok": s3_ok, "required": True, "detail": s3_detail}
 
     free_mb = retention.disk_free_mb()
     checks["disk"] = {

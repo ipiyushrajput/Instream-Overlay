@@ -193,6 +193,9 @@ if [ "$CONFIG_OK" -eq 1 ]; then
   log "Applying database migrations"
   (cd "$PREFIX/backend" && runuser -u "$SERVICE_USER" -- .venv/bin/python -m app.migrate) ||
     note "migrations did not run; check the DB_* settings in $ENV_FILE. The backend retries them at startup."
+  # Copies existing art and proof stills once; does nothing when S3_BUCKET is empty.
+  (cd "$PREFIX/backend" && runuser -u "$SERVICE_USER" -- .venv/bin/python -m app.s3_backfill) ||
+    note "some files did not reach S3; check S3_* in $ENV_FILE and the bucket's permissions, then re-run install.sh"
 fi
 
 log "Installing the backend service"

@@ -12,3 +12,5 @@ alembic==1.13.2
 tzdata==2025.2
 # QR codes for the QR overlay type (pure Python, no imaging library).
 segno==1.6.1
+# S3 storage for overlaid segments, art and proof stills (used only when S3_BUCKET is set).
+boto3==1.35.36

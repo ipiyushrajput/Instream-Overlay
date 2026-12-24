@@ -135,6 +135,10 @@ An *impression* is one viewer session that received at least one overlaid segmen
 Overlaid segment URLs carry the session (`?s=`) for this; origin segments are untouched.
 Console preview players count as viewers.
 
+With S3 and CloudFront on, the server no longer sees segment requests, so it counts from the
+playlist instead: a segment counts once per viewer when it is first listed to them. That means
+*offered*, so it can read slightly high (a viewer who leaves before playing a listed segment).
+
 ## New API endpoints
 
 | Method | Path | Purpose |

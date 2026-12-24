@@ -24,6 +24,8 @@ from .models import VariantInfo
 
 log = logging.getLogger("overlay.transcode")
 
+AUDIO_KBPS = 128
+
 
 def variant_video_params(v: VariantInfo) -> VideoParams:
     return VideoParams(
@@ -40,6 +42,19 @@ def variant_video_params(v: VariantInfo) -> VideoParams:
     )
 
 
+def _bitrate_cap(vp: VideoParams) -> list[str]:
+    """Hold the video to what the variant declares (``bitrate_kbps`` is 90 % of the
+    playlist's BANDWIDTH) less the audio. Quality-based encoding alone has no upper
+    limit, and a segment larger than its variant promises stalls the player. Empty when
+    the origin declares no bandwidth. (Quick Sync has no cap.)"""
+    if not config.BITRATE_CAP or not vp.bitrate_kbps:
+        return []
+    kbps = max(150, vp.bitrate_kbps - (AUDIO_KBPS if vp.has_audio else 0))
+    # Every segment starts with a full buffer, which it may spend on top of the rate:
+    # half a second keeps a 6 s segment at or under the declared figure.
+    return ["-maxrate", f"{kbps}k", "-bufsize", f"{kbps // 2}k"]
+
+
 def _hw_video_encoder(vp: VideoParams) -> Optional[list[str]]:
     """Optional hardware encoder args (NVIDIA NVENC / Intel QSV), selected by
     OVERLAY_HWACCEL. Returns None for the default software path. These accept the
@@ -53,10 +68,11 @@ def _hw_video_encoder(vp: VideoParams) -> Optional[list[str]]:
         if vp.codec == "hevc":
             return ["-c:v", "hevc_nvenc", "-tag:v", "hvc1", "-preset", "p1",
                     "-tune", "ll", "-rc", "vbr", "-cq", q, "-bf", "0",
-                    "-g", "300", "-pix_fmt", pix]
+                    "-g", "300", "-pix_fmt", pix, *_bitrate_cap(vp)]
         return ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll",
-                "-rc", "vbr", "-cq", q, "-bf", "0", "-g", "300", "-pix_fmt", pix]
-    if hw == "qsv":
+                "-rc", "vbr", "-cq", q, "-bf", "0", "-g", "300", "-pix_fmt", pix,
+                *_bitrate_cap(vp)]
+    if hw == "qsv":   # no cap: a max rate would switch it out of quality mode
         if vp.codec == "hevc":
             return ["-c:v", "hevc_qsv", "-tag:v", "hvc1", "-preset", "veryfast",
                     "-global_quality", q, "-bf", "0", "-look_ahead", "0"]
@@ -86,7 +102,7 @@ def _video_encoder(vp: VideoParams, use_hw: bool = True) -> list[str]:
                  "b-adapt=0:no-info=1:log-level=none")
         if config.ENCODER_THREADS:
             x265p += f":frame-threads={config.ENCODER_THREADS}"
-        args += ["-x265-params", x265p]
+        args += ["-x265-params", x265p, *_bitrate_cap(vp)]
         return args
     args = ["-c:v", "libx264", "-preset", config.ENCODER_PRESET,
             "-tune", "zerolatency",
@@ -98,7 +114,7 @@ def _video_encoder(vp: VideoParams, use_hw: bool = True) -> list[str]:
         args += ["-profile:v", vp.profile]
     if vp.x264_level:
         args += ["-level", vp.x264_level]
-    return args
+    return args + _bitrate_cap(vp)
 
 
 def _layer_inputs(images: list, layers: list, seg_duration: float) -> tuple:
@@ -175,7 +191,7 @@ def build_command(origin_url: str, images: list, vp: VideoParams, layers: list,
     if vp.fps:
         cmd += ["-r", f"{vp.fps:g}"]
     if audio:
-        cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", "48000"]
+        cmd += ["-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k", "-ar", "48000"]
     # Shift output timestamps so segments inside one event are continuous.
     cmd += ["-output_ts_offset", f"{mux_offset:.4f}",
             "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", str(out_path)]

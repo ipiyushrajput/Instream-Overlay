@@ -80,6 +80,11 @@ DB_USER=tvpstudio
 DB_PASS='<from Secrets Manager>'   # single-quote anything with spaces, quotes or backslashes
 DB_NAME=tvpstudio
 
+S3_BUCKET=<bucket>                 # empty, with CDN_BASE_URL empty: everything stays on local disk
+S3_REGION=us-west-2                # the bucket's region
+CDN_BASE_URL=https://<id>.cloudfront.net
+# AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY: only without an IAM role on the instance
+
 OVERLAY_HWACCEL=none               # EC2 has no Quick Sync / NVENC
 OVERLAY_BUFFER_SEGMENTS=6          # must stay BELOW the origins' playlist window depth
 
@@ -91,12 +96,45 @@ OVERLAY_DATA_DIR=/var/lib/tvpstudio
 OVERLAY_LOG_DIR=/var/log/tvpstudio
 ```
 
-- **Secrets:** `DB_PASS` is the only one. It has no default; the backend will not start without
+- **Secrets:** `DB_PASS`, and the AWS key pair if the instance has no IAM role (prefer the role). `DB_PASS` has no default; the backend will not start without
   it. Never commit it, never send it in chat or email. The repository's `pre-commit` hook
   refuses a staged `.env` or any secret value from it (§6).
 - **systemd reads the file before the app does** (`EnvironmentFile=`), so its quoting rules
   apply: wrap a value containing spaces, quotes or backslashes in single quotes.
 - An **empty** value means "use the default" — never "off" and never "the current directory".
+
+### Segments through S3 and CloudFront
+
+With `S3_BUCKET` and `CDN_BASE_URL` set, each overlaid segment is transcoded, uploaded, deleted
+from the instance, and only then listed in the playlist with its CloudFront URL. Art and proof
+stills are kept in S3 too; `<data>/uploads` is a cache that refills itself. What the bucket and
+the distribution need is in `INFRA_REQUEST.md` §4a.
+
+**Switching it on** (between overlay windows, since it restarts the service): set the values, run
+`sudo deploy/install.sh` (it copies existing art and proof stills to S3), then check:
+
+```bash
+curl -s http://127.0.0.1:8070/tvpstudio/health | python3 -m json.tool      # "s3": {"ok": true, ...}
+# During an overlay, with a CloudFront segment URL from the output playlist:
+curl -so /dev/null -D - -H 'Origin: https://example.com' \
+     -w 'size=%{size_download} total=%{time_total}s\n' '<that URL>'
+```
+
+Expect `200`, an `access-control-allow-origin` header, and a time well under the segment's length.
+The health check covers the bucket, not CloudFront: a distribution that answers 403 stalls players
+on every overlay, so run the second command before the first real one.
+
+**Switching it off:** empty `S3_BUCKET` and `CDN_BASE_URL` and restart; the instance serves the
+segments again. Art uploaded meanwhile is still in `<data>/uploads` on that instance.
+
+**When S3 fails:** an upload is tried three times, then that segment airs without the overlay and
+an alert is raised.
+Viewers keep playing. If S3 or CloudFront is down altogether, segments already listed in the
+playlist cannot be downloaded either: players pause until those have passed, then continue on
+origin segments by themselves.
+
+**Segment size.** `OVERLAY_BITRATE_CAP=1` (the default, with or without S3) holds an overlaid
+segment to the bitrate its variant declares. Set `0` if overlays look too soft in busy scenes.
 
 ## 4. Installing
 
@@ -127,7 +165,8 @@ What `install.sh` does, in order (every step is safe to repeat):
    `.env`); builds or reuses the venv; installs `requirements.txt`.
 4. Seeds `.env` once; checks it the way the service will (`config.require_settings()`), and if
    something is missing, names it and installs everything else without starting the service.
-5. Runs the database migrations (`python -m app.migrate`).
+5. Runs the database migrations (`python -m app.migrate`) and, with S3 on, copies existing art and
+   proof stills there (`python -m app.s3_backfill`, which skips what is already copied).
 6. Installs and restarts `tvpstudio-backend`.
 7. Builds the console for `/tvpstudio/` and publishes it to `/opt/tvpstudio/www`.
 8. Renders the nginx snippet and the :8070 site, runs `nginx -t`, reloads.
@@ -184,7 +223,7 @@ cd /opt/tvpstudio/backend && sudo -u tvpstudio .venv/bin/alembic downgrade -1
 | Restore | `gunzip -c /var/backups/tvpstudio/tvpstudio-<stamp>.sql.gz \| mysql -h <rds> -u tvpstudio -p tvpstudio` |
 
 **Disk.** Transcoded segments older than `OVERLAY_SEGMENT_RETENTION` (1800 s) are swept every
-`OVERLAY_RETENTION_INTERVAL` (300 s). Proof stills (`<data>/proof`, about 20 KB per aired
+`OVERLAY_RETENTION_INTERVAL` (300 s); with S3 on they are deleted as soon as they are uploaded. Proof stills (`<data>/proof`, about 20 KB per aired
 overlay) are kept 30 days; operator text for text overlays sits in `<data>/text` (tiny). The health check reports `disk` degraded below
 `OVERLAY_MIN_FREE_DISK_MB` (2048).
 
@@ -220,7 +259,8 @@ curl -s -o /dev/null -w '%{http_code}\n' $H/api/health                 # 404  (n
 Then in the console: register a channel, open it, check that the **Output** player plays,
 schedule an overlay a minute ahead, and watch it go `scheduled → active → completed` with the
 art burned into the output. In the output child playlist, overlay segments must appear as
-`/tvpstudio/segment/...` between `#EXT-X-DISCONTINUITY` tags.
+`/tvpstudio/segment/...` (with S3 on, `https://<id>.cloudfront.net/...`) between
+`#EXT-X-DISCONTINUITY` tags.
 
 From a machine **outside** the allowed CIDRs, `https://<host>/tvpstudio/` must not load.
 

@@ -27,12 +27,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-from . import config, db
+from . import config, db, storage
 
 log = logging.getLogger("overlay.tracking")
 
 MAX_SESSIONS = 5000           # distinct viewers kept per overlay
 FLUSH_INTERVAL = 10.0
+START_SEGMENTS = 3            # how far behind the live edge players start
+MAX_OFFERED = 20000           # viewer sessions remembered for counting
 PROOF_RETENTION_S = 30 * 24 * 3600
 PROOF_DIR = config.DATA_DIR / "proof"
 
@@ -121,6 +123,8 @@ class Tracking:
         self._dirty: set[str] = set()
         self._last_flush = time.monotonic()
         self._alert_keys: set = set()
+        # (channel, viewer session) -> newest segment already offered; oldest first.
+        self._offered: dict[tuple, int] = {}
         self._alerts: dict[str, deque] = {}
         self.notify = None   # async callable(channel_id, alert) set by main
 
@@ -190,6 +194,21 @@ class Tracking:
                 r.first_served = r.first_served or stamp
                 r.last_served = stamp
                 self._dirty.add(oid)
+
+    def offered(self, channel_id: str, session: str, edge: int, segments: list) -> list:
+        """Which of a playlist's overlaid ``segments`` [(seq, comp id)] are new to this
+        viewer. Counts deliveries when players fetch the segments from a CDN, where this
+        server never sees the request. A viewer's first playlist counts only its last
+        ``START_SEGMENTS``: a player starts near the live edge and never fetches the rest."""
+        key = (channel_id, session)
+        with self._lock:
+            last = self._offered.pop(key, None)
+            if last is None or edge < last - 100:   # new viewer, or the origin renumbered
+                last = edge - START_SEGMENTS
+            self._offered[key] = max(last, edge)
+            while len(self._offered) > MAX_OFFERED:
+                self._offered.pop(next(iter(self._offered)))
+        return [(s, c) for s, c in segments if s > last]
 
     def mark(self, overlay_id: str, **fields) -> None:
         with self._lock:
@@ -285,6 +304,14 @@ async def capture_proof(segment_file: Path, overlay_id: str, offset_s: float = 2
         tmp.unlink(missing_ok=True)
         return False
     tmp.replace(out)
+    if storage.enabled():
+        try:
+            await asyncio.to_thread(storage.put_proof, out)
+        except storage.StorageError as exc:
+            log.warning("proof still for %s: %s", overlay_id, exc)
+            return False
+        finally:
+            out.unlink(missing_ok=True)
     return True
 
 

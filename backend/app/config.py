@@ -181,6 +181,9 @@ ENCODER_CRF = _int("OVERLAY_ENCODER_CRF", 28)
 # with a few threads each so several variants can run in parallel without
 # oversubscribing the CPU.
 ENCODER_THREADS = _int("OVERLAY_ENCODER_THREADS", 1)
+# Keep each overlaid segment within the bitrate its variant declares. Players choose a
+# quality from the declared figure, so a larger segment downloads slower than they planned.
+BITRATE_CAP = _bool("OVERLAY_BITRATE_CAP", True)
 # Optional hardware video encoder for the overlay segments. "none" uses the
 # software libx264/libx265 path; "nvenc" (NVIDIA) / "qsv" (Intel Quick Sync)
 # offload the encode to the GPU to cut transcode time on a slow CPU. Both accept
@@ -212,6 +215,20 @@ RETENTION_INTERVAL = _int("OVERLAY_RETENTION_INTERVAL", 300)
 MIN_FREE_DISK_MB = _int("OVERLAY_MIN_FREE_DISK_MB", 2048)
 
 
+# --- S3 + CloudFront -------------------------------------------------------
+# Off unless S3_BUCKET is set: segments, art and proof stills then stay on local disk
+# and this server delivers the segments itself. With it on, each overlaid segment is
+# uploaded as soon as it is transcoded and players fetch it from CDN_BASE_URL.
+S3_BUCKET = _str("S3_BUCKET", "")
+S3_REGION = _str("S3_REGION", "us-west-2")
+# Keeps environments apart when they share a bucket.
+S3_PREFIX = _str("S3_PREFIX", f"tvpstudio/{ENV_NAME}").strip("/")
+# The CloudFront address in front of the bucket, e.g. https://dxxxx.cloudfront.net
+CDN_BASE_URL = _str("CDN_BASE_URL", "").rstrip("/")
+# Only for an S3-compatible test server.
+S3_ENDPOINT_URL = _str("S3_ENDPOINT_URL", "") or None
+
+
 # --- MySQL ----------------------------------------------------------------
 # Set DB_ENABLED=0 to run purely in-memory (no MySQL required).
 DB_ENABLED = _bool("DB_ENABLED", True)
@@ -237,6 +254,12 @@ def require_settings() -> None:
         missing.append(
             f"  TVPS_PUBLIC_ORIGIN — environment '{ENV_NAME}' has no domain yet;"
             " set it to the https:// origin this deployment is served from")
+    if S3_BUCKET and not CDN_BASE_URL.startswith(("http://", "https://")):
+        missing.append("  CDN_BASE_URL — S3_BUCKET is set, so the https:// CloudFront address"
+                       " in front of it is needed (or clear S3_BUCKET)")
+    if CDN_BASE_URL and not S3_BUCKET:
+        missing.append("  S3_BUCKET — CDN_BASE_URL is set, so the bucket behind it is needed"
+                       " (or clear CDN_BASE_URL)")
     if DB_ENABLED:
         for name, why in SECRETS.items():
             if not os.environ.get(name):
