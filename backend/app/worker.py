@@ -52,6 +52,9 @@ class Job:
     layers: list          # codecs.Layer per covering overlay
     seg_duration: float   # this segment's own length (for the art fade sync)
     mux_offset: float     # >=0 output_ts_offset so the composition stays continuous
+    # When the segment's turn in the output playlist comes (time.monotonic()); it has
+    # to be ready by then or viewers get the origin segment.
+    due: Optional[float] = None
 
     @property
     def key(self) -> tuple:
@@ -64,6 +67,10 @@ class Job:
 
 def _out_path(channel_id: str, variant_index: int, overlay_id: str, seq: int) -> Path:
     return config.SEGMENT_DIR / channel_id / str(variant_index) / overlay_id / f"{seq}.ts"
+
+
+# The stages a segment goes through, in order.
+STAGES = ("wait", "encode", "upload")
 
 
 class TranscodePool:
@@ -81,6 +88,9 @@ class TranscodePool:
         # included), so the scheduler can say how soon an overlay can start.
         self._durations: dict[str, deque] = {}
         self._queued_at: dict[tuple, float] = {}
+        # Seconds each stage took, per job; and recent ones, for the health report.
+        self._timings: dict[tuple, dict] = {}
+        self._recent: deque = deque(maxlen=300)
         self._status_cb: Optional[Callable[[dict], Awaitable[None]]] = None
 
     def set_status_callback(self, cb: Callable[[dict], Awaitable[None]]) -> None:
@@ -105,6 +115,7 @@ class TranscodePool:
             self._status.pop(key, None)
             self._errors.pop(key, None)
             self._urls.pop(key, None)
+            self._timings.pop(key, None)
             self._seen.pop(key, None)
         if stale:
             log.info("pruned %d settled transcode record(s); %d tracked",
@@ -119,6 +130,32 @@ class TranscodePool:
             return None
         ordered = sorted(d)
         return ordered[min(len(ordered) - 1, int(pct * len(ordered)))]
+
+    def timing_of(self, channel_id: str, variant_index: int, overlay_id: str,
+                  seq: int) -> Optional[dict]:
+        """Seconds spent per stage, and ``spare``: how long before its turn on air the
+        segment was ready (negative when it was late)."""
+        return self._timings.get((channel_id, variant_index, overlay_id, seq))
+
+    def timing_summary(self) -> dict:
+        """The 90th percentile of each stage over recent segments. For ``spare`` it is
+        the 10th: nine segments in ten had at least that much time left."""
+        out: dict = {"segments": len(self._recent)}
+        for name in STAGES + ("spare",):
+            vals = sorted(t[name] for t in self._recent if t.get(name) is not None)
+            if vals:
+                pct = 0.1 if name == "spare" else 0.9
+                out[name] = vals[min(len(vals) - 1, int(pct * len(vals)))]
+        return out
+
+    def late_stage(self, channel_id: str, variants: int, overlay_id: str, seq: int) -> str:
+        """Why a segment is not ready on every variant, in a few words for an alert."""
+        states = [self._status.get((channel_id, vi, overlay_id, seq)) for vi in range(variants)]
+        if JobStatus.FAILED in states:
+            return "transcode failed"
+        if JobStatus.PENDING in states or None in states:
+            return "waiting for a free encoder"
+        return "transcode late"
 
     def tracked(self) -> int:
         """How many transcode records are held, so health can show the prune
@@ -208,6 +245,8 @@ class TranscodePool:
             self._set(job.key, JobStatus.PROCESSING)
             await self._emit(job, JobStatus.PROCESSING)
             started = time.monotonic()
+            took = {"wait": round(started - self._queued_at.get(job.key, started), 2)}
+            self._timings[job.key] = took
             log.info("transcode STARTED ch=%s v%s seq=%s overlay=%s type=%s at=%s",
                      job.channel_id, job.variant_index, job.seq, job.overlay_id,
                      job.overlay_type, _now_iso())
@@ -220,18 +259,25 @@ class TranscodePool:
                 ok, err = await transcode_segment(
                     job.origin_url, job.images, job.vp, job.layers,
                     job.seg_duration, job.mux_offset, out)
-                ms = int((time.monotonic() - started) * 1000)
+                encoded = time.monotonic()
+                ms = int((encoded - started) * 1000)
+                took["encode"] = round(encoded - started, 2)
                 size = out.stat().st_size if ok and out.exists() else 0
                 if ok and storage.enabled():
                     ok, err = await self._store(job, out)
+                    took["upload"] = round(time.monotonic() - encoded, 2)
                 queued = self._queued_at.pop(job.key, started)
                 if ok:
                     self._durations.setdefault(job.channel_id, deque(maxlen=60)).append(
                         time.monotonic() - queued)
                     self._set(job.key, JobStatus.READY)
+                    if job.due is not None:
+                        took["spare"] = round(job.due - time.monotonic(), 2)
+                    self._recent.append(took)
                     log.info("transcode DONE    ch=%s v%s seq=%s overlay=%s in %dms "
-                             "(%d bytes) at=%s", job.channel_id, job.variant_index,
-                             job.seq, job.overlay_id, ms, size, _now_iso())
+                             "(%d bytes) at=%s %s", job.channel_id, job.variant_index,
+                             job.seq, job.overlay_id, ms, size, _now_iso(),
+                             " ".join(f"{k}={v}s" for k, v in took.items()))
                     await self._emit(job, JobStatus.READY)
                 else:
                     self._set(job.key, JobStatus.FAILED)

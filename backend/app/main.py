@@ -1850,8 +1850,15 @@ def _art_path(o: OverlayEvent) -> str:
     return str(config.UPLOAD_DIR / Path(o.image_filename).name)
 
 
+def _due(ch: Channel, pl, seq: int) -> float:
+    """When ``seq`` is published to viewers (time.monotonic()): once the origin is a full
+    hold-back ahead of it, one segment length for each segment still to come."""
+    to_come = seq + _effective_buffer(ch) - pl.segments[-1].seq
+    return time.monotonic() + max(0, to_come) * (pl.target_duration or 6)
+
+
 def _make_overlay_job(channel_id: str, variant_index: int, vp, seg,
-                      members: list, cid: str) -> Job:
+                      members: list, cid: str, due: Optional[float] = None) -> Job:
     sp = _parse_pdt(seg.pdt)
     anchor_pdt = comp_mux_anchor(members)
     layers = []
@@ -1871,7 +1878,7 @@ def _make_overlay_job(channel_id: str, variant_index: int, vp, seg,
         channel_id=channel_id, variant_index=variant_index,
         overlay_id=cid, seq=seg.seq, origin_url=seg.uri, vp=vp,
         images=[_art_path(o) for o in members], layers=layers,
-        seg_duration=(seg.duration or 0.0), mux_offset=mux_offset)
+        seg_duration=(seg.duration or 0.0), mux_offset=mux_offset, due=due)
 
 
 def _all_variants_ready(ch: Channel, overlay_id: str, seq: int) -> tuple:
@@ -2180,7 +2187,8 @@ async def _prewarm_channel(ch: Channel) -> None:
                 continue
             cid, members = _composition(overlays, seg)
             if cid is not None:
-                pool.ensure(_make_overlay_job(ch.id, vi, vp, seg, members, cid))
+                pool.ensure(_make_overlay_job(ch.id, vi, vp, seg, members, cid,
+                                              _due(ch, pl, seg.seq)))
 
 
 async def _prewarm_loop() -> None:
@@ -2255,7 +2263,8 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
     for seg in pl.segments:
         cid, members = _composition(overlays, seg)
         if cid is not None and seg.seq > tl.max_frozen_seq:
-            pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, members, cid))
+            pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, members, cid,
+                                          _due(ch, pl, seg.seq)))
 
     def decide(seg):
         """origin / overlay(all-variants READY). Never returns None: we never
@@ -2271,7 +2280,8 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
         iv = _seg_interval(seg)
         in_break = bool(breaks) and iv is not None and adpolicy.segment_in_break(breaks, *iv)
         if not in_break:
-            pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, members, cid))
+            pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, members, cid,
+                                          _due(ch, pl, seg.seq)))
         ready, nready = _all_variants_ready(ch, cid, seg.seq)
         ready = ready and not in_break
         # The first variant to freeze this seq commits the decision (composition id
@@ -2292,10 +2302,11 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
             return ("overlay", uri, decided)
         if not in_break:
             _log_skip(channel_id, cid, seg.seq, nready, len(ch.variants))
+            why = pool.late_stage(channel_id, len(ch.variants), cid, seg.seq)
             for o in members:
                 if tracking.skipped(o, seg.seq):
                     _pending_alerts.append((channel_id, "skip", "warning",
-                        f"{o.overlay_type.value.replace('_', ' ')} missed segment {seg.seq} (transcode late)", o.id))
+                        f"{o.overlay_type.value.replace('_', ' ')} missed segment {seg.seq} ({why})", o.id))
         return ("origin", seg.uri, None)
 
     before_max = tl.max_frozen_seq
@@ -2366,11 +2377,12 @@ async def debug_channel(channel_id: str, variant_index: int = 0):
     for seg in pl.segments:
         seg_pdt = _parse_pdt(seg.pdt)
         cid, members = _composition(overlays, seg)  # overlap-based, matches serving
-        status = err = None
+        status = err = timing = None
         if cid is not None:
             st = pool.status_of(channel_id, variant_index, cid, seg.seq)
             status = st.value if st else None
             err = pool.error_of(channel_id, variant_index, cid, seg.seq)
+            timing = pool.timing_of(channel_id, variant_index, cid, seg.seq)
         rows.append({
             "seq": seg.seq, "pdt": seg.pdt, "pdt_parsed": bool(seg_pdt),
             "covered_by": members[0].id if members else None,
@@ -2378,6 +2390,7 @@ async def debug_channel(channel_id: str, variant_index: int = 0):
             "layers": [o.overlay_type.value for o in members],
             "transcode_status": status,
             "error": (err[:400] if err else None),
+            "timing": timing,
         })
 
     return {
@@ -2445,6 +2458,7 @@ async def health(response: Response):
         "checks": checks,
         "channels": len(store.list_channels()),
         "transcodes_tracked": pool.tracked(),
+        "transcode_timing": pool.timing_summary(),
         "env": config.ENV_NAME,
         "public_base_url": config.PUBLIC_BASE_URL,
     }
