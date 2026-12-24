@@ -8,6 +8,7 @@ playback never stalls.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import time
 from collections import deque
@@ -55,6 +56,8 @@ class Job:
     # When the segment's turn in the output playlist comes (time.monotonic()); it has
     # to be ready by then or viewers get the origin segment.
     due: Optional[float] = None
+    seg: Optional[object] = None   # the origin's manifest.MediaSegment
+    retried: bool = False
 
     @property
     def key(self) -> tuple:
@@ -76,7 +79,10 @@ STAGES = ("wait", "encode", "upload")
 class TranscodePool:
     def __init__(self, workers: int = config.MAX_TRANSCODE_WORKERS) -> None:
         self._workers = workers
-        self._queue: asyncio.Queue[Job] = asyncio.Queue()
+        # Most urgent first: (already due, due time, arrival, job).
+        self._queue: asyncio.PriorityQueue[tuple] = asyncio.PriorityQueue()
+        self._arrival = itertools.count()
+        self._obsolete: Callable[[Job], bool] = lambda job: False
         self._status: dict[tuple, JobStatus] = {}
         self._errors: dict[tuple, str] = {}
         # Where a segment uploaded to S3 is fetched from (empty on local disk).
@@ -96,6 +102,30 @@ class TranscodePool:
     def set_status_callback(self, cb: Callable[[dict], Awaitable[None]]) -> None:
         self._status_cb = cb
 
+    def set_obsolete_check(self, check: Callable[[Job], bool]) -> None:
+        """``check(job)`` is True when no viewer can be given the segment any more, so a
+        job still waiting is dropped instead of taking an encoder from one that matters."""
+        self._obsolete = check
+
+    def _is_obsolete(self, job: Job) -> bool:
+        try:
+            return self._obsolete(job)
+        except Exception as exc:  # noqa: BLE001 - never lose a segment over the check
+            log.warning("could not tell whether seq=%s is still needed: %s", job.seq, exc)
+            return False
+
+    def _put(self, job: Job) -> None:
+        # What is already due comes last: viewers have most likely been given the origin
+        # segment, so it must not hold up segments that can still make it.
+        due = job.due if job.due is not None else 0.0
+        overdue = job.due is not None and job.due <= time.monotonic() + 0.1
+        self._queue.put_nowait((overdue, due, next(self._arrival), job))
+
+    def _forget(self, key: tuple) -> None:
+        for d in (self._status, self._errors, self._urls, self._timings, self._seen,
+                  self._queued_at):
+            d.pop(key, None)
+
     def prune(self, max_age: float) -> int:
         """Forget jobs finished longer than ``max_age`` ago.
 
@@ -112,11 +142,7 @@ class TranscodePool:
         stale = [k for k, seen in self._seen.items()
                  if seen < cutoff and self._status.get(k) in done]
         for key in stale:
-            self._status.pop(key, None)
-            self._errors.pop(key, None)
-            self._urls.pop(key, None)
-            self._timings.pop(key, None)
-            self._seen.pop(key, None)
+            self._forget(key)
         if stale:
             log.info("pruned %d settled transcode record(s); %d tracked",
                      len(stale), len(self._status))
@@ -208,7 +234,7 @@ class TranscodePool:
             return JobStatus.READY
         self._set(job.key, JobStatus.PENDING)
         self._queued_at[job.key] = time.monotonic()
-        self._queue.put_nowait(job)
+        self._put(job)
         log.info("transcode QUEUED  ch=%s v%s seq=%s overlay=%s qdepth=%d origin=%s",
                  job.channel_id, job.variant_index, job.seq, job.overlay_id,
                  self._queue.qsize(), job.origin_url)
@@ -239,9 +265,19 @@ class TranscodePool:
         finally:
             out.unlink(missing_ok=True)
 
+    @staticmethod
+    def _time_to_retry(job: Job, took: float) -> bool:
+        return job.due is not None and time.monotonic() + max(took, 1.0) < job.due
+
     async def _run(self) -> None:
         while True:
-            job = await self._queue.get()
+            job = (await self._queue.get())[-1]
+            if self._is_obsolete(job):
+                log.info("transcode SKIPPED ch=%s v%s seq=%s overlay=%s: no longer needed",
+                         job.channel_id, job.variant_index, job.seq, job.overlay_id)
+                self._forget(job.key)
+                self._queue.task_done()
+                continue
             self._set(job.key, JobStatus.PROCESSING)
             await self._emit(job, JobStatus.PROCESSING)
             started = time.monotonic()
@@ -258,10 +294,20 @@ class TranscodePool:
                             await asyncio.to_thread(storage.ensure_art, image)
                 ok, err = await transcode_segment(
                     job.origin_url, job.images, job.vp, job.layers,
-                    job.seg_duration, job.mux_offset, out)
+                    job.seg_duration, job.mux_offset, out,
+                    # A second try draws with the original graph, in case the fast one
+                    # is what this segment does not get on with.
+                    **({"fast": False} if job.retried else {}))
                 encoded = time.monotonic()
                 ms = int((encoded - started) * 1000)
                 took["encode"] = round(encoded - started, 2)
+                if not ok and not job.retried and self._time_to_retry(job, encoded - started):
+                    log.warning("transcode RETRY   ch=%s v%s seq=%s: %s", job.channel_id,
+                                job.variant_index, job.seq, err[-300:])
+                    job.retried = True
+                    self._set(job.key, JobStatus.PENDING)
+                    self._put(job)
+                    continue
                 size = out.stat().st_size if ok and out.exists() else 0
                 if ok and storage.enabled():
                     ok, err = await self._store(job, out)
@@ -292,7 +338,8 @@ class TranscodePool:
                               job.channel_id, job.variant_index, job.seq, exc)
                 await self._emit(job, JobStatus.FAILED, str(exc))
             finally:
-                self._queued_at.pop(job.key, None)
+                if self._status.get(job.key) != JobStatus.PENDING:   # not being retried
+                    self._queued_at.pop(job.key, None)
                 self._queue.task_done()
 
 

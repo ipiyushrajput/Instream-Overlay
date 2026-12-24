@@ -163,8 +163,9 @@ PREWARM_INTERVAL = _float("OVERLAY_PREWARM_INTERVAL", 1.5)
 
 # Max concurrent ffmpeg transcodes. Overlay windows fan out one job per variant
 # per segment; enough workers to run all variants of a segment in parallel keeps
-# the all-variants-ready gate from serializing.
-MAX_TRANSCODE_WORKERS = _int("OVERLAY_MAX_WORKERS", 6)
+# the all-variants-ready gate from serializing. By default one per CPU core: measured, more
+# than that slows the most urgent segment down for no gain in throughput.
+MAX_TRANSCODE_WORKERS = _int("OVERLAY_MAX_WORKERS", max(3, os.cpu_count() or 4))
 
 # httpx timeout (seconds) for fetching origin manifests/segments.
 ORIGIN_TIMEOUT = _int("OVERLAY_ORIGIN_TIMEOUT", 15)

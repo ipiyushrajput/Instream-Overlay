@@ -215,6 +215,12 @@ class Store:
         saved = (self._deliveries.get(overlay_id) or {}).get("segments") or 0
         return max(live, int(saved))
 
+    def decided_otherwise(self, channel_id: str, seq: int, overlay_id: str) -> bool:
+        """Whether ``seq`` has already gone out as something other than ``overlay_id``."""
+        with self._lock:
+            d = self._seq_overlay.get(channel_id, {})
+            return seq in d and d[seq] != overlay_id
+
     def record_seq_decision(self, channel_id: str, seq: int,
                             overlay_id: "str | None") -> "str | None":
         """Commit the overlay/origin decision for one segment sequence, first

@@ -279,6 +279,7 @@ async def lifespan(app: FastAPI):
                                        follow_redirects=True,
                                        verify=config.VERIFY_TLS)
     pool.set_status_callback(_on_segment_status)
+    pool.set_obsolete_check(_job_obsolete)
     pool.start()
     # Background pre-warm: transcode overlays across all variants the moment their
     # segments appear at the origin, well ahead of the held-back output edge.
@@ -1878,7 +1879,23 @@ def _make_overlay_job(channel_id: str, variant_index: int, vp, seg,
         channel_id=channel_id, variant_index=variant_index,
         overlay_id=cid, seq=seg.seq, origin_url=seg.uri, vp=vp,
         images=[_art_path(o) for o in members], layers=layers,
-        seg_duration=(seg.duration or 0.0), mux_offset=mux_offset, due=due)
+        seg_duration=(seg.duration or 0.0), mux_offset=mux_offset, due=due, seg=seg)
+
+
+def _queue_overlay(ch: Channel, variant_index: int, vp, pl, seg, members: list, cid: str) -> None:
+    """Queue a segment's transcode, unless viewers already have it as something else."""
+    if not store.decided_otherwise(ch.id, seg.seq, cid):
+        pool.ensure(_make_overlay_job(ch.id, variant_index, vp, seg, members, cid,
+                                      _due(ch, pl, seg.seq)))
+
+
+def _job_obsolete(job: Job) -> bool:
+    """A queued transcode nobody will see: its segment has gone out without it, or its
+    overlay was deleted, switched off, moved, or stacked with another since."""
+    if store.decided_otherwise(job.channel_id, job.seq, job.overlay_id):
+        return True
+    overlays = [o for o in store.overlays_for_channel(job.channel_id) if o.enabled]
+    return _composition(overlays, job.seg)[0] != job.overlay_id
 
 
 def _all_variants_ready(ch: Channel, overlay_id: str, seq: int) -> tuple:
@@ -2187,8 +2204,7 @@ async def _prewarm_channel(ch: Channel) -> None:
                 continue
             cid, members = _composition(overlays, seg)
             if cid is not None:
-                pool.ensure(_make_overlay_job(ch.id, vi, vp, seg, members, cid,
-                                              _due(ch, pl, seg.seq)))
+                _queue_overlay(ch, vi, vp, pl, seg, members, cid)
 
 
 async def _prewarm_loop() -> None:
@@ -2263,8 +2279,7 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
     for seg in pl.segments:
         cid, members = _composition(overlays, seg)
         if cid is not None and seg.seq > tl.max_frozen_seq:
-            pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, members, cid,
-                                          _due(ch, pl, seg.seq)))
+            _queue_overlay(ch, variant_index, vp, pl, seg, members, cid)
 
     def decide(seg):
         """origin / overlay(all-variants READY). Never returns None: we never
@@ -2280,8 +2295,7 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
         iv = _seg_interval(seg)
         in_break = bool(breaks) and iv is not None and adpolicy.segment_in_break(breaks, *iv)
         if not in_break:
-            pool.ensure(_make_overlay_job(channel_id, variant_index, vp, seg, members, cid,
-                                          _due(ch, pl, seg.seq)))
+            _queue_overlay(ch, variant_index, vp, pl, seg, members, cid)
         ready, nready = _all_variants_ready(ch, cid, seg.seq)
         ready = ready and not in_break
         # The first variant to freeze this seq commits the decision (composition id
