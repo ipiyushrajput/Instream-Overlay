@@ -62,6 +62,18 @@ the earliest possible time). An overlay that has not started can be moved or ret
 (Schedule tab, drag; or the edit button). Each change bumps its revision, so old renders are never
 reused.
 
+### When a segment is not ready in time
+
+Each segment airs with the overlay only if every quality of it is ready; otherwise all of them
+play the original segment. What happens to the rest of the overlay depends on its length:
+
+- **2 minutes or less:** once it has been on air, the first missed segment ends it, so it does
+  not vanish and come back. Tracking shows it as partly aired and cut short, with the cause.
+- **Longer:** it skips the missed segment and carries on.
+- A segment missed before anything has aired only makes the overlay start late.
+
+`OVERLAY_STOP_AFTER_MISS_SECONDS` changes the limit; `0` lets every overlay carry on.
+
 ## Ad breaks
 
 Every HLS ad-marker style is read: `EXT-X-CUE-OUT` / `-CONT` / `-IN`, `EXT-X-DATERANGE`

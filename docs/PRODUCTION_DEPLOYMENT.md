@@ -158,6 +158,8 @@ length. The per-segment figures are in `/api/channels/<id>/debug`.
 
 - `OVERLAY_MAX_WORKERS`: leave empty for one transcode per core. An `.env` from an earlier
   release has `6`; clear it.
+- `OVERLAY_STOP_AFTER_MISS_SECONDS` (120): overlays up to this long end at the first segment they
+  miss once on air, instead of vanishing and coming back. `0` lets every overlay carry on.
 - `OVERLAY_FAST_GRAPH=0` goes back to the original, slower way of drawing overlays, should one
   ever look wrong.
 

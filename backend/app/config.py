@@ -161,6 +161,11 @@ HEVC_EXTRA_BUFFER = _int("OVERLAY_HEVC_EXTRA_BUFFER", 3)
 # queues overlay transcodes for segments that just appeared (seconds).
 PREWARM_INTERVAL = _float("OVERLAY_PREWARM_INTERVAL", 1.5)
 
+# An overlay scheduled for at most this many seconds ends at the first segment it misses
+# once on air, rather than vanishing for a segment and coming back. Longer ones come back.
+# 0: they all do.
+STOP_AFTER_MISS_SECONDS = _float("OVERLAY_STOP_AFTER_MISS_SECONDS", 120.0)
+
 # Max concurrent ffmpeg transcodes. Overlay windows fan out one job per variant
 # per segment; enough workers to run all variants of a segment in parallel keeps
 # the all-variants-ready gate from serializing. By default one per CPU core: measured, more

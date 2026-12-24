@@ -2358,7 +2358,12 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
             _log_skip(channel_id, cid, seg.seq, nready, len(ch.variants))
             why = pool.late_stage(channel_id, len(ch.variants), cid, seg.seq)
             for o in members:
-                if tracking.skipped(o, seg.seq):
+                first_miss = tracking.skipped(o, seg.seq)
+                if _stop_after_miss(o, seg, why):
+                    _pending_alerts.append((channel_id, "cut_short", "warning",
+                        f"{o.overlay_type.value.replace('_', ' ')} stopped after missing segment "
+                        f"{seg.seq} ({why})", o.id))
+                elif first_miss:
                     _pending_alerts.append((channel_id, "skip", "warning",
                         f"{o.overlay_type.value.replace('_', ' ')} missed segment {seg.seq} ({why})", o.id))
         return ("origin", seg.uri, None)
@@ -2392,11 +2397,46 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
     return PlainTextResponse(text, media_type="application/vnd.apple.mpegurl")
 
 
-# Alerts raised inside decide() (sync), sent once the playlist is rendered.
+def _stop_after_miss(o: OverlayEvent, seg, why: str) -> bool:
+    """End a short overlay at a segment it missed after going on air, so it does not
+    vanish and come back. A long one (an all-day logo) carries on after the gap: the rest
+    of its time is worth more. True if it was stopped."""
+    limit = config.STOP_AFTER_MISS_SECONDS
+    length = o.requested_seconds or (o.end_pdt - o.start_pdt).total_seconds()
+    if limit <= 0 or length > limit:
+        return False
+    # On air before this segment, and not since: a variant running behind passes old
+    # misses again, which must not stop an overlay that started late or came back.
+    rec = tracking.get(o.id)
+    aired = rec.aired if rec else {}
+    if not any(s < seg.seq for s in aired) or any(s >= seg.seq for s in aired):
+        return False
+    iv = _seg_interval(seg)
+    if iv is None or not o.start_pdt < iv[0] < o.end_pdt:
+        return False
+    old_end, o.end_pdt = o.end_pdt, iv[0]
+    # No new revision, as when an ad break cuts it short: what has aired is unchanged.
+    o.requested_seconds = length
+    o.history.append({"at": datetime.now(timezone.utc).isoformat(), "event": "ended_early",
+                      "reason": f"missed segment {seg.seq} ({why})",
+                      "from": old_end.isoformat(timespec="seconds"),
+                      "to": o.end_pdt.isoformat(timespec="seconds")})
+    store.add_overlay(o)
+    _pending_updates.append(o)
+    log.warning("overlay %s stopped at seq=%s: %s", o.id, seg.seq, why)
+    return True
+
+
+# Alerts and overlay changes raised inside decide() (sync), sent once the playlist is
+# rendered.
 _pending_alerts: list = []
+_pending_updates: list = []
 
 
 async def _drain_alerts() -> None:
+    while _pending_updates:
+        await _broadcast({"type": "overlay_updated",
+                          "overlay": _pending_updates.pop(0).model_dump(mode="json")})
     while _pending_alerts:
         cid, kind, sev, msg, oid = _pending_alerts.pop(0)
         await tracking.alert(cid, kind, sev, msg, overlay_id=oid)
