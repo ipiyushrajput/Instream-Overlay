@@ -101,7 +101,8 @@ def _video_encoder(vp: VideoParams, use_hw: bool = True) -> list[str]:
         x265p = ("no-open-gop=1:no-scenecut=1:bframes=0:rc-lookahead=0:"
                  "b-adapt=0:no-info=1:log-level=none")
         if config.ENCODER_THREADS:
-            x265p += f":frame-threads={config.ENCODER_THREADS}"
+            # Two frames at a time: sooner done when cores are free, for the same CPU.
+            x265p += f":frame-threads={max(2, config.ENCODER_THREADS)}"
         args += ["-x265-params", x265p, *_bitrate_cap(vp)]
         return args
     args = ["-c:v", "libx264", "-preset", config.ENCODER_PRESET,
@@ -182,7 +183,7 @@ def build_command(origin_url: str, images: list, vp: VideoParams, layers: list,
         maps += ["-map", "[outa]"]
     cmd = [
         config.FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
-        "-rw_timeout", "15000000",
+        *(["-rw_timeout", "15000000"] if "://" in origin_url else []),
         "-i", origin_url,
         *inputs,
         "-filter_complex", graphs,

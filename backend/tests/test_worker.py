@@ -2,7 +2,7 @@
 import asyncio
 import time
 
-from app import worker
+from app import config, worker
 from app.codecs import Layer, VideoParams
 from app.worker import Job, JobStatus, TranscodePool
 
@@ -111,3 +111,67 @@ def test_no_retry_when_it_would_be_late(monkeypatch):
     calls, j = [], job(1, 0.5)
     pool = run(monkeypatch, [j], failing(9, calls))
     assert len(calls) == 1 and pool.status_of(*j.key) == JobStatus.FAILED
+
+
+def fetcher(fail=0, calls=None):
+    async def fetch(url, path):
+        calls.append(url)
+        if len(calls) <= fail:
+            path.write_bytes(b"half")
+            raise OSError("reset")
+        path.write_bytes(b"origin")
+    return fetch
+
+
+def test_the_origin_segment_is_downloaded_first_and_deleted_after(monkeypatch):
+    got, calls = [], []
+
+    async def note(src, *a, **kw):
+        got.append((src, open(src, "rb").read()))
+        return await encode(src, *a, **kw)
+
+    j = job(1)
+    pool = run(monkeypatch, [j], note, setup=lambda p: p.set_fetcher(fetcher(1, calls)))
+    assert calls == [j.origin_url] * 2                    # one retry
+    assert got[0][1] == b"origin"
+    assert not list((config.SEGMENT_DIR / "_src").iterdir())
+    assert "fetch" in pool.timing_of(*j.key)
+
+
+def test_ffmpeg_downloads_it_when_we_cannot(monkeypatch):
+    got = []
+
+    async def note(src, *a, **kw):
+        got.append(src)
+        return await encode(src, *a, **kw)
+
+    j = job(1)
+    pool = run(monkeypatch, [j], note, setup=lambda p: p.set_fetcher(fetcher(9, [])))
+    assert got == [j.origin_url] and pool.status_of(*j.key) == JobStatus.READY
+
+
+def test_a_slow_origin_does_not_hold_an_encoder(monkeypatch):
+    async def fetch(url, path):
+        if url == "slow":
+            await asyncio.sleep(0.5)
+        path.write_bytes(b"x")
+
+    order = []
+
+    async def note(src, images, vp, layers, dur, off, out, **kw):
+        order.append(out.stem)
+        return await encode(src, images, vp, layers, dur, off, out)
+
+    slow, quick = job(1, 5.0, origin_url="slow"), job(2, 60.0, origin_url="quick")
+    run(monkeypatch, [slow, quick], note, setup=lambda p: p.set_fetcher(fetch))
+    assert order == ["2", "1"]
+
+
+def test_late_stage_blames_the_origin_while_downloading():
+    pool = TranscodePool()
+    pool.set_fetcher(fetcher(0, []))
+    key = ("ch", 0, "ov", 1)
+    pool._status[key] = JobStatus.PENDING
+    assert pool.late_stage("ch", 1, "ov", 1) == "slow origin"
+    pool._timings[key] = {"fetch": 0.2}
+    assert pool.late_stage("ch", 1, "ov", 1) == "waiting for a free encoder"

@@ -154,6 +154,19 @@ def _ensure_pdt(channel_id: str, pl) -> bool:
     return True
 
 
+async def _download(url: str, path: Path) -> None:
+    """Save an origin segment to ``path``, over the connections kept open to the origin."""
+    async with app.state.http.stream("GET", url) as resp:
+        resp.raise_for_status()
+        size = 0
+        with path.open("wb") as f:
+            async for chunk in resp.aiter_bytes(256 * 1024):
+                f.write(chunk)
+                size += len(chunk)
+    if not size:
+        raise ValueError("empty segment")
+
+
 async def _channel_media(channel_id: str, origin_uri: str, fresh: bool = False):
     """Fetch + parse a channel's origin media playlist, with PDT ensured. ``fresh`` skips
     the cache, so a new segment is seen at once."""
@@ -284,6 +297,7 @@ async def lifespan(app: FastAPI):
                                        verify=config.VERIFY_TLS)
     pool.set_status_callback(_on_segment_status)
     pool.set_obsolete_check(_job_obsolete)
+    pool.set_fetcher(_download)
     pool.start()
     # Background pre-warm: transcode overlays across all variants the moment their
     # segments appear at the origin, well ahead of the held-back output edge.
