@@ -12,6 +12,7 @@ without it, naming what is missing. See .env.example.
 from __future__ import annotations
 
 import logging
+import sys
 import logging.handlers
 import os
 from dataclasses import dataclass
@@ -160,10 +161,16 @@ HEVC_EXTRA_BUFFER = _int("OVERLAY_HEVC_EXTRA_BUFFER", 3)
 # queues overlay transcodes for segments that just appeared (seconds).
 PREWARM_INTERVAL = _float("OVERLAY_PREWARM_INTERVAL", 1.5)
 
+# An overlay scheduled for at most this many seconds ends at the first segment it misses
+# once on air, rather than vanishing for a segment and coming back. Longer ones come back.
+# 0: they all do.
+STOP_AFTER_MISS_SECONDS = _float("OVERLAY_STOP_AFTER_MISS_SECONDS", 120.0)
+
 # Max concurrent ffmpeg transcodes. Overlay windows fan out one job per variant
 # per segment; enough workers to run all variants of a segment in parallel keeps
-# the all-variants-ready gate from serializing.
-MAX_TRANSCODE_WORKERS = _int("OVERLAY_MAX_WORKERS", 6)
+# the all-variants-ready gate from serializing. By default one per CPU core: measured, more
+# than that slows the most urgent segment down for no gain in throughput.
+MAX_TRANSCODE_WORKERS = _int("OVERLAY_MAX_WORKERS", max(3, os.cpu_count() or 4))
 
 # httpx timeout (seconds) for fetching origin manifests/segments.
 ORIGIN_TIMEOUT = _int("OVERLAY_ORIGIN_TIMEOUT", 15)
@@ -180,6 +187,12 @@ ENCODER_CRF = _int("OVERLAY_ENCODER_CRF", 28)
 # with a few threads each so several variants can run in parallel without
 # oversubscribing the CPU.
 ENCODER_THREADS = _int("OVERLAY_ENCODER_THREADS", 1)
+# Prepare still art once per segment and use fixed positions while nothing moves: the same
+# picture for a half to a quarter of the CPU. 0 goes back to redoing both on every frame.
+FAST_GRAPH = _bool("OVERLAY_FAST_GRAPH", True)
+# Keep each overlaid segment within the bitrate its variant declares. Players choose a
+# quality from the declared figure, so a larger segment downloads slower than they planned.
+BITRATE_CAP = _bool("OVERLAY_BITRATE_CAP", True)
 # Optional hardware video encoder for the overlay segments. "none" uses the
 # software libx264/libx265 path; "nvenc" (NVIDIA) / "qsv" (Intel Quick Sync)
 # offload the encode to the GPU to cut transcode time on a slow CPU. Both accept
@@ -211,6 +224,20 @@ RETENTION_INTERVAL = _int("OVERLAY_RETENTION_INTERVAL", 300)
 MIN_FREE_DISK_MB = _int("OVERLAY_MIN_FREE_DISK_MB", 2048)
 
 
+# --- S3 + CloudFront -------------------------------------------------------
+# Off unless S3_BUCKET is set: segments, art and proof stills then stay on local disk
+# and this server delivers the segments itself. With it on, each overlaid segment is
+# uploaded as soon as it is transcoded and players fetch it from CDN_BASE_URL.
+S3_BUCKET = _str("S3_BUCKET", "")
+S3_REGION = _str("S3_REGION", "us-west-2")
+# Keeps environments apart when they share a bucket.
+S3_PREFIX = _str("S3_PREFIX", f"tvpstudio/{ENV_NAME}").strip("/")
+# The CloudFront address in front of the bucket, e.g. https://dxxxx.cloudfront.net
+CDN_BASE_URL = _str("CDN_BASE_URL", "").rstrip("/")
+# Only for an S3-compatible test server.
+S3_ENDPOINT_URL = _str("S3_ENDPOINT_URL", "") or None
+
+
 # --- MySQL ----------------------------------------------------------------
 # Set DB_ENABLED=0 to run purely in-memory (no MySQL required).
 DB_ENABLED = _bool("DB_ENABLED", True)
@@ -236,6 +263,12 @@ def require_settings() -> None:
         missing.append(
             f"  TVPS_PUBLIC_ORIGIN — environment '{ENV_NAME}' has no domain yet;"
             " set it to the https:// origin this deployment is served from")
+    if S3_BUCKET and not CDN_BASE_URL.startswith(("http://", "https://")):
+        missing.append("  CDN_BASE_URL — S3_BUCKET is set, so the https:// CloudFront address"
+                       " in front of it is needed (or clear S3_BUCKET)")
+    if CDN_BASE_URL and not S3_BUCKET:
+        missing.append("  S3_BUCKET — CDN_BASE_URL is set, so the bucket behind it is needed"
+                       " (or clear CDN_BASE_URL)")
     if DB_ENABLED:
         for name, why in SECRETS.items():
             if not os.environ.get(name):
@@ -260,10 +293,46 @@ LOG_LEVEL = _str("OVERLAY_LOG_LEVEL", "INFO").upper()
 LOG_DIR = Path(_str("OVERLAY_LOG_DIR", str(REPO_ROOT / "logs")))
 
 
+def _whoami() -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_name
+    except Exception:  # noqa: BLE001 (Windows has no pwd)
+        return "this user"
+
+
 def ensure_dirs() -> None:
-    SEGMENT_DIR.mkdir(parents=True, exist_ok=True)
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    """Create the data folders, or stop with a message that says what to fix.
+    The log folder is optional: without it, logs still go to stdout (journald)."""
+    for d in (SEGMENT_DIR, UPLOAD_DIR):
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ConfigError(
+                f"OVERLAY_DATA_DIR ({DATA_DIR}) is not writable by {_whoami()}: {exc.strerror}. "
+                f"Set OVERLAY_DATA_DIR in backend/.env to a folder that user owns "
+                f"(deploy/install.sh uses /var/lib/tvpstudio).") from None
+    _log_dir_ok()
+
+
+_LOG_DIR_WARNED = False
+
+
+def _log_dir_ok() -> bool:
+    global _LOG_DIR_WARNED
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        probe = LOG_DIR / ".write-test"
+        probe.touch()
+        probe.unlink()
+        return True
+    except OSError as exc:
+        if not _LOG_DIR_WARNED:
+            _LOG_DIR_WARNED = True
+            print(f"WARNING: log folder {LOG_DIR} is not writable by {_whoami()} ({exc.strerror}); "
+                  f"logging to stdout only. Set OVERLAY_LOG_DIR in backend/.env "
+                  f"(deploy/install.sh uses /var/log/tvpstudio).", file=sys.stderr, flush=True)
+        return False
 
 
 def setup_logging() -> logging.Logger:
@@ -271,15 +340,17 @@ def setup_logging() -> logging.Logger:
     the uvicorn console) plus a rotating file handler in ``<repo>/logs``. The
     same file handler is attached to uvicorn's loggers so HTTP access/errors
     land in the file too."""
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    to_file = _log_dir_ok()
     level = getattr(logging, LOG_LEVEL, logging.INFO)
     fmt = logging.Formatter(
         "%(asctime)s %(levelname)-7s %(name)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S")
 
-    file_handler = logging.handlers.RotatingFileHandler(
-        LOG_DIR / "backend.log", maxBytes=5_000_000, backupCount=5)
-    file_handler.setFormatter(fmt)
+    file_handler = None
+    if to_file:
+        file_handler = logging.handlers.RotatingFileHandler(
+            LOG_DIR / "backend.log", maxBytes=5_000_000, backupCount=5)
+        file_handler.setFormatter(fmt)
 
     logger = logging.getLogger("overlay")
     if not any(isinstance(h, logging.StreamHandler) and
@@ -289,15 +360,18 @@ def setup_logging() -> logging.Logger:
         stream.setFormatter(fmt)
         logger.addHandler(stream)
     # Avoid duplicate file handlers on reload.
-    if not any(isinstance(h, logging.handlers.RotatingFileHandler) for h in logger.handlers):
+    if file_handler and not any(isinstance(h, logging.handlers.RotatingFileHandler)
+                                for h in logger.handlers):
         logger.addHandler(file_handler)
     logger.setLevel(level)
     logger.propagate = False
 
     # Capture uvicorn's request/error logs in the same file.
-    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+    # (Not on "uvicorn" itself: uvicorn.error propagates to it, which wrote every
+    # line twice.)
+    for name in ("uvicorn.error", "uvicorn.access"):
         ul = logging.getLogger(name)
-        if not any(isinstance(h, logging.handlers.RotatingFileHandler)
-                   for h in ul.handlers):
+        if file_handler and not any(isinstance(h, logging.handlers.RotatingFileHandler)
+                                    for h in ul.handlers):
             ul.addHandler(file_handler)
     return logger

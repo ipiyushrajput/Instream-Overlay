@@ -160,6 +160,19 @@ if [ ! -f "$ENV_FILE" ]; then
       "$REPO_ROOT/backend/.env.example" > "$ENV_FILE"
   note "created $ENV_FILE — set TVPS_ENV and the DB_* values, then re-run this script."
 fi
+# An existing .env keeps its values, but the data and log folders must be set: empty,
+# the backend falls back to folders under $PREFIX, which the service user cannot write.
+for kv in "OVERLAY_DATA_DIR=${DATA_DIR}" "OVERLAY_LOG_DIR=${LOG_DIR}"; do
+  key="${kv%%=*}"
+  if ! grep -qE "^${key}=[^[:space:]]" "$ENV_FILE"; then
+    if grep -qE "^${key}=" "$ENV_FILE"; then
+      sed -i "s|^${key}=.*|${kv}|" "$ENV_FILE"
+    else
+      printf '%s\n' "$kv" >> "$ENV_FILE"
+    fi
+    note "set ${kv} in $ENV_FILE (it was empty)"
+  fi
+done
 chmod 600 "$ENV_FILE"
 chown -R "$SERVICE_USER:$SERVICE_USER" "$PREFIX/backend" "$DATA_DIR" "$LOG_DIR"
 
@@ -180,6 +193,9 @@ if [ "$CONFIG_OK" -eq 1 ]; then
   log "Applying database migrations"
   (cd "$PREFIX/backend" && runuser -u "$SERVICE_USER" -- .venv/bin/python -m app.migrate) ||
     note "migrations did not run; check the DB_* settings in $ENV_FILE. The backend retries them at startup."
+  # Copies existing art and proof stills once; does nothing when S3_BUCKET is empty.
+  (cd "$PREFIX/backend" && runuser -u "$SERVICE_USER" -- .venv/bin/python -m app.s3_backfill) ||
+    note "some files did not reach S3; check S3_* in $ENV_FILE and the bucket's permissions, then re-run install.sh"
 fi
 
 log "Installing the backend service"

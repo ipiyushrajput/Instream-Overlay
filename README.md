@@ -1,7 +1,7 @@
 # TV Plus STUDIO — Instream Overlay
 
-A Transmit.Live-style system that burns **in-stream overlays** (L-band, top band, bottom band,
-PIP) into a **live HLS stream** *without transcoding the whole stream*. Only the segments inside
+A Transmit.Live-style system that burns **in-stream overlays** (L-band, right L, top/bottom band,
+PIP, double box, logo, QR code, lower third, ticker, clock) into a **live HLS stream** *without transcoding the whole stream*. Only the segments inside
 an operator-selected overlay window get transcoded; every other segment is served straight from
 the origin via its absolute URL. The server mirrors the master + child manifests and splices
 the overlaid segments in between `#EXT-X-DISCONTINUITY` markers, preserving
@@ -15,6 +15,7 @@ modeled on and [`docs/architecture.md`](docs/architecture.md) for how it works.
 
 | Document | For |
 |---|---|
+| [`docs/FEATURES.md`](docs/FEATURES.md) | What operators can do: overlay types, library, ad breaks, automation, schedule, tracking, new API |
 | [`SETUP.md`](SETUP.md) | Running it on your own machine — Ubuntu and Windows |
 | [`docs/PRODUCTION_DEPLOYMENT.md`](docs/PRODUCTION_DEPLOYMENT.md) | Deploying dev / stg / prd on EC2 behind an ALB: install, upgrade, rollback, operations |
 | [`docs/INFRA_REQUEST.md`](docs/INFRA_REQUEST.md) | What the infrastructure team provisions: ports, paths, security groups, ALB, RDS |
@@ -108,6 +109,9 @@ Backend routes. Behind nginx (and the Vite proxy) every one is reached under
 | GET  | `/api/health` | database / ffmpeg / ffprobe / free disk; **503** when degraded |
 | WS   | `/ws` | per-segment transcode + overlay lifecycle events |
 
+Automation rules, ad breaks, tracking, the overlay library and more: see the endpoint table in
+[`docs/FEATURES.md`](docs/FEATURES.md#new-api-endpoints).
+
 ### Playback correctness (how the live playlist stays valid)
 
 Each segment's fate (origin vs overlaid) is **frozen the first time it is
@@ -138,7 +142,8 @@ gitignored and must never be committed.
 | `PUBLIC_BASE_URL` | origin + base path | the address a **viewer** reaches; every manifest/segment URL is built from it. Set only to bypass nginx and the prefix |
 | `OVERLAY_BUFFER_SEGMENTS` | `6` | how far behind live we hold the output (the transcode headroom). **Must stay below the origin's window depth** — at or above it, the hold-back consumes the whole window and the output manifest comes back empty |
 | `OVERLAY_HEVC_EXTRA_BUFFER` | `3` | extra hold-back when the origin is HEVC (libx265 is heavier) |
-| `OVERLAY_MAX_WORKERS` | `6` | concurrent ffmpeg transcodes; enough to run all variants of a segment in parallel |
+| `OVERLAY_MAX_WORKERS` | one per CPU core | concurrent ffmpeg transcodes |
+| `OVERLAY_FAST_GRAPH` | `1` | draw overlays the cheap way, same picture; `0` = the original way |
 | `OVERLAY_HWACCEL` | `none` | `none` \| `qsv` \| `nvenc`; a failed hardware encode retries in software. Servers have no Quick Sync — keep `none` there |
 | `OVERLAY_ENCODER_PRESET` | `ultrafast` | x264/x265 preset for the squeezed overlay segments |
 | `OVERLAY_ENCODER_CRF` | `28` | encode quality for overlay segments |

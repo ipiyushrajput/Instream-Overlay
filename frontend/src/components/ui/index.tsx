@@ -85,12 +85,12 @@ export function MetricTile({
   suffix?: ReactNode
 }) {
   /* A measurement that has not been taken reads as absent, not as a value of its own. */
-  const absent = value === '—' || value === null || value === undefined
+  const absent = value === '-' || value === null || value === undefined
   return (
     <div className="card card-pad">
       <p className="label">{label}</p>
       <p className={cx('metric mt-1.5', absent ? 'text-ink-faint' : METRIC_TONE[tone])}>
-        {absent ? <span className="font-sans text-section font-normal">—</span> : value}
+        {absent ? <span className="font-sans text-section font-normal">-</span> : value}
         {!absent && suffix && (
           <span className="ml-1 text-micro font-normal text-ink-faint">{suffix}</span>
         )}
@@ -185,7 +185,7 @@ export function SegmentedControl<T extends string | number>({
               'rounded-tile border px-3 py-1.5 text-small font-semibold transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50',
               active
                 ? 'border-brand-600 bg-brand-50 text-brand-600'
-                : 'border-surface-line bg-white text-ink-muted hover:border-surface-lineStrong hover:text-ink',
+                : 'border-surface-line bg-surface text-ink-muted hover:border-surface-lineStrong hover:text-ink',
             )}
           >
             {option.label}
@@ -274,7 +274,7 @@ export function Stepper({
                 'flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-micro font-semibold',
                 done && 'bg-clean-500 text-white',
                 active && 'bg-brand-600 text-white',
-                !done && !active && 'border border-surface-lineStrong bg-white text-ink-faint',
+                !done && !active && 'border border-surface-lineStrong bg-surface text-ink-faint',
               )}
             >
               {done ? <IconCheck size={13} /> : index + 1}
@@ -389,7 +389,7 @@ export function CopyButton({
           Copied
         </>
       ) : state === 'failed' ? (
-        'Copy blocked — select and copy'
+        'Copy blocked, select and copy'
       ) : (
         label
       )}

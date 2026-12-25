@@ -1,0 +1,60 @@
+/*
+ * Samsung TV Plus broadcast-graphics style, taken from the original band art:
+ * dark navy panels, the TV Plus mark, a bold white headline with a blue second line,
+ * a red FREE badge, a QR panel, a thin blue→red rule and small uppercase labels.
+ * Every default overlay template uses these tokens, so they read as one family.
+ */
+@font-face { font-family: Poppins; font-weight: 400; src: url(fonts/poppins-latin-400-normal.woff2); }
+@font-face { font-family: Poppins; font-weight: 500; src: url(fonts/poppins-latin-500-normal.woff2); }
+@font-face { font-family: Poppins; font-weight: 600; src: url(fonts/poppins-latin-600-normal.woff2); }
+@font-face { font-family: Poppins; font-weight: 700; src: url(fonts/poppins-latin-700-normal.woff2); }
+@font-face { font-family: Poppins; font-weight: 800; src: url(fonts/poppins-latin-800-normal.woff2); }
+
+:root {
+  --panel: #0c0e14;          /* band panels */
+  --panel-2: #131826;        /* raised panel / gradient end */
+  --ink: #ffffff;
+  --muted: #b8bfcc;          /* secondary copy */
+  --blue: #2f6bff;           /* "All for free." */
+  --mark-blue: #01a0e5;      /* TV Plus mark */
+  --mark-orange: #ff4e1a;
+  --red: #ff3b30;            /* FREE badge, NOW STREAMING */
+  --rule: linear-gradient(90deg, #2f6bff 0%, #7b3fe4 55%, #ff3b30 100%);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: transparent; }
+body {
+  font-family: Poppins, system-ui, sans-serif;
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+.canvas { position: relative; width: 1920px; height: 1080px; }
+.panel { position: absolute; background: var(--panel); }
+.rule { position: absolute; height: 4px; background: var(--rule); }
+
+.mark-lockup { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.mark-lockup .word { font-weight: 600; font-size: 22px; line-height: 1.05; text-align: center; }
+
+.headline { font-weight: 700; font-size: 44px; line-height: 1.1; letter-spacing: -0.01em; }
+.headline .accent { color: var(--blue); }
+.label {
+  font-weight: 500; font-size: 15px; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--muted);
+}
+.kicker { font-weight: 700; font-size: 15px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--red); }
+
+.badge {
+  background: var(--red); border-radius: 10px; color: #fff; text-align: center;
+  padding: 10px 26px;
+}
+.badge b { display: block; font-weight: 800; font-size: 34px; line-height: 1; }
+.badge small { display: block; font-size: 13px; margin-top: 6px; opacity: 0.92; }
+
+.qr { background: #fff; border-radius: 10px; padding: 10px; display: grid; place-items: center; }
+.qr svg { display: block; }
+.qr-copy { font-size: 20px; line-height: 1.2; }
+.qr-copy .accent { color: var(--blue); font-weight: 700; }
+.qr-copy small { display: block; font-size: 11px; color: var(--muted); margin-top: 4px; }

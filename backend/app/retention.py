@@ -37,7 +37,10 @@ def sweep_segments(root: Path | None = None, max_age: int | None = None) -> tupl
 
     cutoff = time.time() - max_age
     removed = reclaimed = 0
-    for path in root.rglob("*.ts"):
+    # Transcoded segments, and the stills grabbed from origin segments for the
+    # exact-time picker (SEGMENT_DIR/_thumbs) — both only matter while live.
+    candidates = [p for pattern in ("*.ts", "*.jpg") for p in root.rglob(pattern)]
+    for path in candidates:
         try:
             stat = path.stat()
             if stat.st_mtime >= cutoff:

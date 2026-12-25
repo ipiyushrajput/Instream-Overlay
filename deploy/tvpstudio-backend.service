@@ -38,9 +38,10 @@ TimeoutStopSec=45
 # will serve.
 KillMode=control-group
 
-# Six parallel encodes fit comfortably; the cap stops a runaway encode from taking the host.
-MemoryMax=6G
-MemoryHigh=5G
+# One encode per core, at most about 300 MB each (1080p HEVC), fits comfortably on 2 GB per
+# core; the cap stops a runaway encode from taking the host.
+MemoryMax=60%
+MemoryHigh=50%
 TasksMax=4096
 LimitNOFILE=65535
 

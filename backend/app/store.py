@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime
 
 from . import db
-from .models import Channel, OverlayEvent
+from .models import Channel, OverlayEvent, OverlayRule
 
 log = logging.getLogger("overlay.store")
 
@@ -36,8 +36,11 @@ class Store:
         # variant to freeze that seq. All other variants and the audio/subtitle
         # renditions follow it, so every variant agrees on discontinuity placement.
         self._seq_overlay: dict[str, dict[int, "str | None"]] = {}
+        # composition id -> overlay ids composited into it (see main.comp_id).
+        self._comps: dict[str, tuple] = {}
         self._sessions: list[dict] = []       # viewer sessions (master hits)
         self._deliveries: dict[str, dict] = {}  # overlay_id -> delivery record
+        self._rules: dict[str, OverlayRule] = {}  # automation rules
 
     def load_from_db(self) -> None:
         """Hydrate the in-memory store from MySQL on startup."""
@@ -53,6 +56,12 @@ class Store:
                 self._overlays[ov.id] = ov
             except Exception as exc:  # noqa: BLE001
                 log.warning("skip bad overlay row: %s", exc)
+        for data in db.load_rules():
+            try:
+                r = OverlayRule.model_validate(data)
+                self._rules[r.id] = r
+            except Exception as exc:  # noqa: BLE001
+                log.warning("skip bad rule row: %s", exc)
         self._sessions = db.load_sessions()
         for d in db.load_deliveries():
             self._deliveries[d["overlay_id"]] = d
@@ -115,8 +124,32 @@ class Store:
                 self._deliveries.pop(oid, None)
             self._sessions = [s for s in self._sessions if s.get("channel_id") != channel_id]
             self._seq_overlay.pop(channel_id, None)
+            rule_ids = [r.id for r in self._rules.values() if r.channel_id == channel_id]
+            for rid in rule_ids:
+                self._rules.pop(rid, None)
+        for rid in rule_ids:
+            db.delete_rule(rid)
         db.delete_channel(channel_id)
         db.delete_channel_sessions(channel_id)
+        return existed
+
+    # automation rules
+    def add_rule(self, rule: OverlayRule) -> OverlayRule:
+        with self._lock:
+            self._rules[rule.id] = rule
+        db.upsert_rule(rule)
+        return rule
+
+    def get_rule(self, rule_id: str) -> OverlayRule | None:
+        return self._rules.get(rule_id)
+
+    def rules_for_channel(self, channel_id: str) -> list[OverlayRule]:
+        return [r for r in self._rules.values() if r.channel_id == channel_id]
+
+    def delete_rule(self, rule_id: str) -> bool:
+        with self._lock:
+            existed = self._rules.pop(rule_id, None) is not None
+        db.delete_rule(rule_id)
         return existed
 
     # overlays
@@ -136,15 +169,57 @@ class Store:
         db.delete_overlay(overlay_id)
         return existed
 
+    def all_overlays(self) -> list[OverlayEvent]:
+        return list(self._overlays.values())
+
     def overlays_for_channel(self, channel_id: str) -> list[OverlayEvent]:
         return [o for o in self._overlays.values() if o.channel_id == channel_id]
 
     def mark_injected(self, overlay_id: str, seq: int) -> None:
+        """Note that a segment of this overlay went on air, and save the running
+        count — so the delivery survives a restart even if nobody opened the
+        overlay list while it played (that used to be the only place it was saved)."""
         with self._lock:
-            self._injected.setdefault(overlay_id, set()).add(seq)
+            seqs = self._injected.setdefault(overlay_id, set())
+            if seq in seqs:
+                return
+            seqs.add(seq)
+            o = self._overlays.get(overlay_id)
+            prior = self._deliveries.get(overlay_id) or {}
+            if o is None or len(seqs) <= int(prior.get("segments") or 0):
+                return
+            rec = {"overlay_id": overlay_id, "channel_id": o.channel_id,
+                   "overlay_type": o.overlay_type.value, "segments": len(seqs),
+                   "status": prior.get("status") or "active"}
+            self._deliveries[overlay_id] = rec
+        db.upsert_delivery(rec)
+
+    def register_comp(self, comp_id: str, overlay_ids: list) -> None:
+        if comp_id not in self._comps:
+            with self._lock:
+                self._comps[comp_id] = tuple(overlay_ids)
+                if len(self._comps) > 20000:  # bounded: oldest entries go first
+                    for k in list(self._comps)[:5000]:
+                        self._comps.pop(k, None)
+
+    def comp_members(self, comp_id: str) -> tuple:
+        """The overlays in a composition; a lone overlay's comp id is its own id."""
+        return self._comps.get(comp_id, (comp_id,))
 
     def injected_count(self, overlay_id: str) -> int:
-        return len(self._injected.get(overlay_id, ()))
+        """Segments delivered for an overlay. The live set is in memory; after a
+        restart the saved delivery record still knows how many went out, so a
+        delivered overlay never reads as "expired" just because the process
+        restarted."""
+        live = len(self._injected.get(overlay_id, ()))
+        saved = (self._deliveries.get(overlay_id) or {}).get("segments") or 0
+        return max(live, int(saved))
+
+    def decided_otherwise(self, channel_id: str, seq: int, overlay_id: str) -> bool:
+        """Whether ``seq`` has already gone out as something other than ``overlay_id``."""
+        with self._lock:
+            d = self._seq_overlay.get(channel_id, {})
+            return seq in d and d[seq] != overlay_id
 
     def record_seq_decision(self, channel_id: str, seq: int,
                             overlay_id: "str | None") -> "str | None":

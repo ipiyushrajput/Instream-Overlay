@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- Default LOGO overlay: the TV Plus mark with the wordmark, on transparency.
+     Rendered at 900x300 and scaled by the transcoder to the logo size (8 % of frame
+     height by default), so it is drawn large to stay crisp. -->
+<link rel="stylesheet" href="../brand.css">
+<style>
+  .logo { width: 900px; height: 300px; display: flex; align-items: center; gap: 34px; padding: 0 18px; }
+  .logo img { height: 236px; filter: drop-shadow(0 4px 10px rgba(0,0,0,.45)); }
+  .logo .word { font-weight: 700; font-size: 92px; line-height: .98; letter-spacing: -0.01em;
+                text-shadow: 0 4px 14px rgba(0,0,0,.55), 0 1px 2px rgba(0,0,0,.6); }
+</style>
+</head>
+<body data-size="900x300">
+  <div class="logo">
+    <img src="../mark.svg" alt="">
+    <div class="word">Samsung<br>TV Plus</div>
+  </div>
+</body>
+</html>

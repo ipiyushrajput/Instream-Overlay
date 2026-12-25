@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 230">
+  <!-- The Samsung TV Plus mark, redrawn as vector from the brand icon so it stays sharp
+       at any size: a blue screen behind, an orange screen in front, a dark display and
+       the stand cut-out. Colours sampled from the icon: #01A0E5, #FF4E1A. -->
+  <rect x="8" y="8" width="246" height="164" rx="26" fill="#01A0E5"/>
+  <rect x="52" y="50" width="260" height="168" rx="26" fill="#FF4E1A"/>
+  <rect x="54" y="52" width="232" height="128" rx="14" fill="#0b0b0f"/>
+  <rect x="122" y="176" width="96" height="22" rx="4" fill="#0b0b0f"/>
+</svg>

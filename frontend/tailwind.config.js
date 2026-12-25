@@ -8,6 +8,7 @@
  * @type {import('tailwindcss').Config}
  */
 export default {
+  darkMode: 'class',
   content: ['./index.html', './src/**/*.{js,jsx,ts,tsx}'],
   theme: {
     extend: {
@@ -30,41 +31,43 @@ export default {
       },
       colors: {
         brand: {
-          50: '#EEF1FC',
-          100: '#DDE2F7',
-          200: '#B9C2EC',
-          300: '#8D9BDE',
-          400: '#5568C4',
-          500: '#2B41AE',
-          600: '#1428A0', // Samsung blue — primary actions and navigation state
-          700: '#101F80',
-          800: '#0C1760',
-          900: '#081040',
+          50: 'rgb(var(--c-brand-50) / <alpha-value>)',
+          100: 'rgb(var(--c-brand-100) / <alpha-value>)',
+          200: 'rgb(var(--c-brand-200) / <alpha-value>)',
+          300: 'rgb(var(--c-brand-300) / <alpha-value>)',
+          400: 'rgb(var(--c-brand-400) / <alpha-value>)',
+          500: 'rgb(var(--c-brand-500) / <alpha-value>)',
+          600: 'rgb(var(--c-brand-600) / <alpha-value>)',
+          700: 'rgb(var(--c-brand-700) / <alpha-value>)',
+          800: 'rgb(var(--c-brand-800) / <alpha-value>)',
+          900: 'rgb(var(--c-brand-900) / <alpha-value>)',
         },
         violet: {
-          50: '#F5ECFD',
-          100: '#EBDBFB',
-          200: '#D7BBF5',
-          300: '#B681EA',
-          500: '#7B2CBF', // gradient midpoint — warnings and secondary emphasis
-          600: '#66229F',
-          700: '#4E1A7A',
+          50: 'rgb(var(--c-violet-50) / <alpha-value>)',
+          100: 'rgb(var(--c-violet-100) / <alpha-value>)',
+          200: 'rgb(var(--c-violet-200) / <alpha-value>)',
+          300: 'rgb(var(--c-violet-300) / <alpha-value>)',
+          500: 'rgb(var(--c-violet-500) / <alpha-value>)',
+          600: 'rgb(var(--c-violet-600) / <alpha-value>)',
+          700: 'rgb(var(--c-violet-700) / <alpha-value>)',
         },
         pink: {
-          50: '#FFECF1',
-          100: '#FFD9E2',
-          200: '#FFB3C4',
-          300: '#FF7E9B',
-          500: '#FF2D55', // TV Plus pink — intervention, escalation, exceptional states
-          600: '#E01142',
-          700: '#B00B33',
+          50: 'rgb(var(--c-pink-50) / <alpha-value>)',
+          100: 'rgb(var(--c-pink-100) / <alpha-value>)',
+          200: 'rgb(var(--c-pink-200) / <alpha-value>)',
+          300: 'rgb(var(--c-pink-300) / <alpha-value>)',
+          500: 'rgb(var(--c-pink-500) / <alpha-value>)',
+          600: 'rgb(var(--c-pink-600) / <alpha-value>)',
+          700: 'rgb(var(--c-pink-700) / <alpha-value>)',
         },
         clean: {
-          50: '#E7F7EE',
-          100: '#CBEEDB',
-          500: '#12864C',
-          600: '#0F7B45',
+          50: 'rgb(var(--c-clean-50) / <alpha-value>)',
+          100: 'rgb(var(--c-clean-100) / <alpha-value>)',
+          500: 'rgb(var(--c-clean-500) / <alpha-value>)',
+          600: 'rgb(var(--c-clean-600) / <alpha-value>)',
         },
+        // A constant dark: backdrops, letterboxing behind images, tooltips. Same in both themes.
+        night: '#0B1020',
         rail: {
           DEFAULT: '#0D1430', // navigation rail — the operator's fixed anchor
           hover: '#16204A',
@@ -74,17 +77,17 @@ export default {
           text: '#E7EAF5',
         },
         ink: {
-          DEFAULT: '#0B1020',
-          soft: '#31384D',
-          muted: '#667085',
-          faint: '#98A0B4',
+          DEFAULT: 'rgb(var(--c-ink) / <alpha-value>)',
+          soft: 'rgb(var(--c-ink-soft) / <alpha-value>)',
+          muted: 'rgb(var(--c-ink-muted) / <alpha-value>)',
+          faint: 'rgb(var(--c-ink-faint) / <alpha-value>)',
         },
         surface: {
-          DEFAULT: '#FFFFFF',
-          sunken: '#F4F5F9', // page ground
-          raised: '#FAFBFD',
-          line: '#E6E8F0',
-          lineStrong: '#D4D8E6',
+          DEFAULT: 'rgb(var(--c-surface) / <alpha-value>)',
+          sunken: 'rgb(var(--c-surface-sunken) / <alpha-value>)',
+          raised: 'rgb(var(--c-surface-raised) / <alpha-value>)',
+          line: 'rgb(var(--c-surface-line) / <alpha-value>)',
+          lineStrong: 'rgb(var(--c-surface-lineStrong) / <alpha-value>)',
         },
       },
       boxShadow: {

@@ -28,10 +28,30 @@ async function req(method, path, body) {
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
+  return parse(res);
+}
+
+/** An Error whose message is readable and whose ``detail`` keeps the server's
+ *  structured answer (e.g. {code: "too_early", earliest_start_pdt}). */
+export class ApiError extends Error {
+  constructor(message, status, detail) {
+    super(message);
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function parse(res) {
   const text = await res.text();
   let data;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-  if (!res.ok) throw new Error(typeof data === "string" ? data : (data?.detail || res.status));
+  if (!res.ok) {
+    const detail = data && typeof data === "object" ? data.detail : data;
+    const message = typeof detail === "string" ? detail
+      : (detail?.message || (Array.isArray(detail) ? detail.map((d) => d.msg).join("; ") : null)
+         || `HTTP ${res.status}`);
+    throw new ApiError(message, res.status, detail);
+  }
   return data;
 }
 
@@ -53,7 +73,52 @@ export const api = {
   listOverlays: (id) => req("GET", `/api/channels/${id}/overlays`),
   createRelative: (payload) => req("POST", "/api/overlays/relative", payload),
   createAbsolute: (payload) => req("POST", "/api/overlays", payload),
+  updateOverlay: (id, patch) => req("PUT", `/api/overlays/${id}`, patch),
   deleteOverlay: (id) => req("DELETE", `/api/overlays/${id}`),
+  scheduleWindow: (id) => req("GET", `/api/channels/${id}/schedule-window`),
+  segmentThumbUrl: (id, seq) => `${API_BASE}/api/channels/${id}/segments/${seq}/thumb.jpg`,
+
+  // automation + ad breaks
+  listRules: (id) => req("GET", `/api/channels/${id}/rules`),
+  createRule: (id, body) => req("POST", `/api/channels/${id}/rules`, body),
+  updateRule: (ruleId, patch) => req("PUT", `/api/rules/${ruleId}`, patch),
+  deleteRule: (ruleId) => req("DELETE", `/api/rules/${ruleId}`),
+  ruleOccurrences: (ruleId) => req("GET", `/api/rules/${ruleId}/occurrences`),
+  fireRule: (ruleId, body = {}) => req("POST", `/api/rules/${ruleId}/fire`, body),
+  fireRuleUrl: (ruleId) => absoluteUrl(`${API_BASE}/api/rules/${ruleId}/fire`),
+  epgChannels: (url) => req("GET", `/api/epg/channels?url=${encodeURIComponent(url)}`),
+  adBreaks: (id, hours = 24) => req("GET", `/api/channels/${id}/ad-breaks?hours=${hours}`),
+
+  // tracking
+  dashboard: (id, hours = 24) => req("GET", `/api/channels/${id}/dashboard?hours=${hours}`),
+  alerts: (id, hours = 24) => req("GET", `/api/channels/${id}/alerts?hours=${hours}`),
+  asRunCsvUrl: (id, hours = 24) => `${API_BASE}/api/channels/${id}/as-run.csv?hours=${hours}`,
+  proofUrl: (overlayId) => `${API_BASE}/api/overlays/${overlayId}/proof.jpg`,
+
+  // overlay library
+  overlayTypes: () => req("GET", "/api/overlay-types"),
+  listAssets: (type) => req("GET", type ? `/api/assets?overlay_type=${encodeURIComponent(type)}` : "/api/assets"),
+  updateAsset: (id, patch) => req("PATCH", `/api/assets/${id}`, patch),
+  deleteAsset: (id) => req("DELETE", `/api/assets/${id}`),
+  async uploadAsset(overlayType, file, name) {
+    const fd = new FormData();
+    fd.append("overlay_type", overlayType);
+    fd.append("name", name || "");
+    fd.append("file", file);
+    return parse(await fetch(`${API_BASE}/api/assets`, { method: "POST", body: fd }));
+  },
+  // Motion art shows as its poster still.
+  assetUrl: (asset) => `${API_BASE}/uploads/${encodeURIComponent(asset.poster || asset.filename)}`,
+  artThumbUrl: (filename) => `${API_BASE}/uploads/${encodeURIComponent(String(filename).replace(/\.(mov|mp4)$/, ".poster.png"))}`,
+  previewUrl: (assetId, { channelId, corner, size, opacity, bust } = {}) => {
+    const q = new URLSearchParams();
+    if (channelId) q.set("channel_id", channelId);
+    if (corner) q.set("corner", corner);
+    if (size != null) q.set("size", String(size));
+    if (opacity != null) q.set("opacity", String(opacity));
+    if (bust) q.set("_", String(bust));
+    return `${API_BASE}/api/assets/${assetId}/preview.jpg?${q}`;
+  },
   defaults: () => req("GET", "/api/defaults"),
   fromUrl: (url) => req("POST", "/api/overlays/from-url", { url }),
   async uploadImage(file) {

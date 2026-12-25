@@ -33,8 +33,7 @@ export default function ApiExplorer({ mode = "common", channelId }) {
 
   return (
     <Card>
-      <CardHeader title="API explorer"
-                  subtitle={mode === "channel" ? "This channel's endpoints" : `Every path is under ${API_BASE || "/"}`} />
+      <CardHeader title="API explorer" />
       <div className="card-divider" />
       <div className="card-pad space-y-3">
         <div className="flex flex-wrap gap-2">
@@ -49,7 +48,7 @@ export default function ApiExplorer({ mode = "common", channelId }) {
           </p>
           {text && <CopyButton text={text} label="Copy JSON" />}
         </div>
-        <pre className="evidence manifest-pane max-h-[420px] whitespace-pre-wrap break-all">{text || "—"}</pre>
+        <pre className="evidence manifest-pane max-h-[420px] whitespace-pre-wrap break-all">{text || "-"}</pre>
       </div>
     </Card>
   );

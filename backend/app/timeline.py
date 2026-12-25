@@ -47,6 +47,7 @@ class VariantTimeline:
     scrolled_injected: int = 0     # injected discontinuities that have scrolled out
     max_frozen_seq: int = -1
     prev_kind: str = "origin"      # kind of the most recently frozen segment
+    prev_overlay_id: Optional[str] = None  # its composition, when overlaid
 
     def _prune_below(self, low: int) -> None:
         for s in [s for s in self.frozen if s < low]:
@@ -98,9 +99,14 @@ class VariantTimeline:
                 seq=seg.seq, uri=uri, duration=seg.duration, pdt=seg.pdt,
                 kind=kind, overlay_id=overlay_id,
                 disc_native=seg.discontinuity_before,
-                disc_injected=(kind != self.prev_kind),
+                # A boundary origin<->overlay, and also between two different
+                # compositions: each one's timestamps run from its own anchor, so
+                # back-to-back overlays would otherwise jump in PTS mid-stream.
+                disc_injected=(kind != self.prev_kind
+                               or (kind == "overlay" and overlay_id != self.prev_overlay_id)),
                 tags=list(seg.tags))
             self.prev_kind = kind
+            self.prev_overlay_id = overlay_id
             self.max_frozen_seq = seg.seq
             s += 1
 

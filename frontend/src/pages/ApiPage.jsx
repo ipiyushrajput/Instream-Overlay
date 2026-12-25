@@ -5,8 +5,7 @@ import { PageBody, PageHeader } from "../components/layout/PageHeader";
 export default function ApiPage() {
   return (
     <div>
-      <PageHeader title="API explorer"
-                  subtitle="Call the operator API directly and read the raw response." />
+      <PageHeader title="API explorer" />
       <PageBody>
         <ApiExplorer mode="common" />
       </PageBody>
