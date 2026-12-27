@@ -113,9 +113,45 @@ def _tracker(channel_id: str) -> BreakTracker:
     return t
 
 
+# When each channel's ad markers were last read, and since when it has been watched.
+_ad_read: dict[str, datetime] = {}
+_ad_watched: dict[str, datetime] = {}
+_ad_unread: set = set()                 # channels already reported as not being read
+AD_READ_LIMIT = timedelta(seconds=30)
+
+
 def _forget_ads(channel_id: str) -> None:
-    for d in (_trackers, _ad_variant, _ad_searched):
+    for d in (_trackers, _ad_variant, _ad_searched, _ad_read, _ad_watched):
         d.pop(channel_id, None)
+    _ad_unread.discard(channel_id)
+
+
+def _ads_unread(ch: Channel) -> bool:
+    """Whether an active channel's ad markers have gone unread for too long, so breaks may
+    be missed. (A stopped channel is not read at all, and says so by its status.)"""
+    since = max(filter(None, (_ad_read.get(ch.id), _ad_watched.get(ch.id))), default=None)
+    return ch.status == "active" and since is not None \
+        and datetime.now(timezone.utc) - since > AD_READ_LIMIT
+
+
+# The playlist last served for each variant and rendition: (when, text). Once a channel
+# is stopped its viewers get this one, marked as ended.
+_last_served: dict[tuple, tuple] = {}
+
+
+def _ended(channel_id: str, name) -> PlainTextResponse:
+    """A stopped channel's playlist: what was listed when it stopped, and the end. A player
+    plays that out and finishes; one that was not watching is told the channel is gone."""
+    at, text = _last_served.get((channel_id, name), (0.0, None))
+    if text is None:
+        raise HTTPException(410, "channel is stopped")
+    return PlainTextResponse(text.rstrip("\n") + "\n#EXT-X-ENDLIST\n",
+                             media_type="application/vnd.apple.mpegurl")
+
+
+def _require_active(ch: Channel) -> None:
+    if ch.status == "stopped":
+        raise HTTPException(409, {"code": "stopped", "message": "Start the channel first"})
 
 
 def _drop_timelines(channel_id: str) -> None:
@@ -338,15 +374,20 @@ app.add_middleware(
 _ws_clients: set[WebSocket] = set()
 
 
+WS_SEND_LIMIT = 2.0
+
+
 async def _broadcast(message: dict) -> None:
-    dead = []
-    for ws in list(_ws_clients):
+    """Tell every open console. One that has stalled is dropped (it reconnects by itself):
+    waiting for it would hold up whoever is telling, ad-break detection included."""
+    async def send(ws: WebSocket) -> None:
         try:
-            await ws.send_json(message)
+            await asyncio.wait_for(ws.send_json(message), WS_SEND_LIMIT)
         except Exception:  # noqa: BLE001
-            dead.append(ws)
-    for ws in dead:
-        _ws_clients.discard(ws)
+            _ws_clients.discard(ws)
+
+    if _ws_clients:
+        await asyncio.gather(*(send(ws) for ws in list(_ws_clients)))
 
 
 @app.websocket("/ws")
@@ -498,7 +539,10 @@ async def channel_status(channel_id: str):
     ch = store.get_channel(channel_id)
     if not ch or not ch.variants:
         raise HTTPException(404, "channel not found")
-    pl = await _channel_media(channel_id, ch.variants[0].origin_uri)
+    try:
+        pl = await _channel_media(channel_id, ch.variants[0].origin_uri)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"the origin can't be read: {exc}")
     edge = _live_edge_pdt(pl)
     overlays = store.overlays_for_channel(channel_id)
     window = await _schedule_window(ch)
@@ -508,7 +552,10 @@ async def channel_status(channel_id: str):
     out_edge = datetime.fromisoformat(window["output_edge_pdt"])
     on_air_break = tracker.covering(out_edge)
     upcoming = sorted((b for b in tracker.breaks if b.start > out_edge), key=lambda b: b.start)
+    read = _ad_read.get(channel_id)
     return {
+        "ad_breaks_read": ch.status == "active" and not _ads_unread(ch),
+        "ad_breaks_read_at": read.isoformat() if read else None,
         "protect_ad_breaks": ch.protect_ad_breaks,
         "ad_guard_seconds": ch.ad_guard_seconds,
         "in_ad_break": on_air_break is not None,
@@ -946,6 +993,7 @@ async def create_overlay(req: CreateOverlayRequest):
     ch = store.get_channel(req.channel_id)
     if not ch or not ch.variants:
         raise HTTPException(404, "channel not found")
+    _require_active(ch)
     await _fetch_art(req.image_filename)
     filename, asset_id = _resolve_art(req.overlay_type.value, req.asset_id, req.image_filename)
     options, filename, asset_id = _type_options(req.overlay_type.value, req.options, filename, asset_id)
@@ -974,6 +1022,7 @@ async def create_overlay_relative(req: CreateOverlayRelativeRequest):
     ch = store.get_channel(req.channel_id)
     if not ch or not ch.variants:
         raise HTTPException(404, "channel not found")
+    _require_active(ch)
     await _fetch_art(req.image_filename)
     filename, asset_id = _resolve_art(req.overlay_type.value, req.asset_id, req.image_filename)
     options, filename, asset_id = _type_options(req.overlay_type.value, req.options, filename, asset_id)
@@ -1011,6 +1060,7 @@ async def update_overlay(overlay_id: str, req: UpdateOverlayRequest):
     ch = store.get_channel(o.channel_id)
     if not ch or not ch.variants:
         raise HTTPException(404, "channel not found")
+    _require_active(ch)
     window = await _schedule_window(ch)
     if o.start_pdt < datetime.fromisoformat(window["earliest_start_pdt"]):
         raise HTTPException(409, {"code": "started",
@@ -1239,6 +1289,7 @@ async def fire_rule(rule_id: str, payload: Optional[dict] = None):
     ch = store.get_channel(rule.channel_id)
     if not ch or not ch.variants:
         raise HTTPException(404, "channel not found")
+    _require_active(ch)
     body = payload or {}
     window = await _schedule_window(ch)
     earliest = datetime.fromisoformat(window["earliest_start_pdt"])
@@ -1342,7 +1393,16 @@ async def list_ad_markers(channel_id: str):
     if not store.get_channel(channel_id):
         raise HTTPException(404, "channel not found")
     tracker = _tracker(channel_id)
-    return {"channel_id": channel_id, "variant_index": _ad_variant.get(channel_id, 0),
+    ch = store.get_channel(channel_id)
+    read = _ad_read.get(channel_id)
+    return {"channel_id": channel_id, "channel_status": ch.status,
+            "note": ("the channel is stopped, so its ad markers are not read"
+                     if ch.status == "stopped" else
+                     "the origin has not been read lately, so breaks may be missing; see the log"
+                     if _ads_unread(ch) else None),
+            "last_read": read.isoformat() if read else None,
+            "segments_read": len(tracker.evidence),
+            "variant_index": _ad_variant.get(channel_id, 0),
             "ad_breaks": [b.to_dict() for b in tracker.breaks],
             "markers": tracker.markers()}
 
@@ -1606,6 +1666,11 @@ async def channel_insights(channel_id: str):
     return _channel_insights(ch)
 
 
+def _forget_served(channel_id: str) -> None:
+    for k in [k for k in _last_served if k[0] == channel_id]:
+        _last_served.pop(k, None)
+
+
 def _teardown_processing(ch: Channel) -> None:
     """Drop the live processing state (timelines + cached manifests) for a
     channel without removing the channel itself."""
@@ -1616,30 +1681,52 @@ def _teardown_processing(ch: Channel) -> None:
     _forget_ads(ch.id)
 
 
+async def _note_switch(ch: Channel, what: str, request: Optional[Request]) -> None:
+    """Record who stopped or started a channel, as far as is known without a login."""
+    who = ""
+    if request is not None:
+        who = (request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+               or (request.client.host if request.client else ""))[:64]
+    log.info("%s channel=%s by=%s", what, ch.id, who or "unknown")
+    await tracking.alert(ch.id, f"channel_{what}", "info",
+                         f"Channel {what}" + (f" from {who}" if who else ""),
+                         key=f"{ch.id}:{what}:{time.time()}")
+
+
 @app.post("/api/channels/{channel_id}/stop", response_model=Channel)
-async def stop_channel(channel_id: str):
-    """Stop ingestion but KEEP the channel (name + origin) in the DB so it stays
-    in the channel list as 'stopped' and can be started again later."""
+async def stop_channel(channel_id: str, request: Request = None):
+    """Stop a channel: its output ends for every viewer, and nothing is read, scheduled or
+    transcoded until it is started. The channel itself (name, origin, overlays) is kept."""
     ch = store.get_channel(channel_id)
     if not ch:
         raise HTTPException(404, "channel not found")
-    _teardown_processing(ch)
+    if ch.status == "stopped":
+        return ch
     ch.status = "stopped"
     store.update_channel(ch)
-    log.info("stopped channel=%s (kept)", channel_id)
+    _teardown_processing(ch)
+    # Only playlists still being watched can be ended: an old one would send a player back.
+    for k in [k for k, (at, _) in _last_served.items()
+              if k[0] == channel_id and time.monotonic() - at > 30]:
+        _last_served.pop(k, None)
+    await _note_switch(ch, "stopped", request)
     await _broadcast({"type": "channel_stopped", "channel_id": channel_id})
     return ch
 
 
 @app.post("/api/channels/{channel_id}/start", response_model=Channel)
-async def start_channel(channel_id: str):
-    """Resume ingestion for a previously stopped channel."""
+async def start_channel(channel_id: str, request: Request = None):
+    """Start a stopped channel. Its output begins afresh, so players load it again."""
     ch = store.get_channel(channel_id)
     if not ch:
         raise HTTPException(404, "channel not found")
+    if ch.status == "active":
+        return ch
+    _teardown_processing(ch)
+    _forget_served(channel_id)
     ch.status = "active"
     store.update_channel(ch)
-    log.info("started channel=%s", channel_id)
+    await _note_switch(ch, "started", request)
     await _broadcast({"type": "channel_started", "channel_id": channel_id})
     return ch
 
@@ -1651,6 +1738,7 @@ async def delete_channel_ep(channel_id: str):
     if not ch:
         raise HTTPException(404, "channel not found")
     _teardown_processing(ch)
+    _forget_served(channel_id)
     store.delete_channel(channel_id)
     tracking.forget_channel(channel_id)
     log.info("deleted channel=%s", channel_id)
@@ -1705,6 +1793,8 @@ async def _render_rendition(channel_id: str, rname: str):
     rend = _find_rendition(ch, rname)
     if not rend:
         raise HTTPException(404, "rendition not found")
+    if ch.status == "stopped":
+        return _ended(channel_id, rname)
     idx = rend["idx"]
     try:
         text = await _fetch_origin_cached(app.state.http, rend["origin_uri"])
@@ -1731,6 +1821,7 @@ async def _render_rendition(channel_id: str, rname: str):
                         version=sub_pl.version, header_extra=sub_pl.header_extra)
         for s in [s for s in mem if s < out.media_sequence - 200]:
             mem.pop(s, None)
+        _last_served[(channel_id, rname)] = (time.monotonic(), manifest.render_media(out))
         return PlainTextResponse(manifest.render_media(out),
                                  media_type="application/vnd.apple.mpegurl")
 
@@ -1761,6 +1852,7 @@ async def _render_rendition(channel_id: str, rname: str):
                         pdt_for=pdt_for, dur_for=dur_for)
     for s in [s for s in mem if s < out.media_sequence - 200]:
         mem.pop(s, None)
+    _last_served[(channel_id, rname)] = (time.monotonic(), manifest.render_media(out))
     return PlainTextResponse(manifest.render_media(out),
                              media_type="application/vnd.apple.mpegurl")
 
@@ -1786,6 +1878,8 @@ async def serve_master(channel_id: str, request: Request):
     ch = store.get_channel(channel_id)
     if not ch:
         raise HTTPException(404, "channel not found")
+    if ch.status == "stopped":
+        raise HTTPException(410, "channel is stopped")
     # A master hit == a viewer session. Mint a session id + start time, carry
     # them (plus uid) on the variant + rendition URLs, and record it for
     # Insights — unless this is our own console preview (?preview=1).
@@ -1937,6 +2031,9 @@ def _queue_overlay(ch: Channel, variant_index: int, vp, pl, seg, members: list, 
 def _job_obsolete(job: Job) -> bool:
     """A queued transcode nobody will see: its segment has gone out without it, or its
     overlay was deleted, switched off, moved, or stacked with another since."""
+    ch = store.get_channel(job.channel_id)
+    if ch is None or ch.status == "stopped":
+        return True
     if store.decided_otherwise(job.channel_id, job.seq, job.overlay_id):
         return True
     overlays = [o for o in store.overlays_for_channel(job.channel_id) if o.enabled]
@@ -2232,6 +2329,22 @@ async def _ad_playlist(ch: Channel, tracker: BreakTracker, pl0):
     return pl0
 
 
+_origin_warned: dict[str, float] = {}
+PREWARM_LIMIT = 30.0
+
+
+async def _watch_ad_reading(ch: Channel) -> None:
+    """Say so, once per outage, when an active channel's ad markers are not being read."""
+    _ad_watched.setdefault(ch.id, datetime.now(timezone.utc))
+    if not _ads_unread(ch):
+        _ad_unread.discard(ch.id)
+    elif ch.id not in _ad_unread:
+        _ad_unread.add(ch.id)
+        await tracking.alert(ch.id, "ads_unread", "error",
+                             "Ad breaks are not being read from the origin",
+                             key=f"{ch.id}:ads_unread:{time.time()}")
+
+
 async def _prewarm_channel(ch: Channel) -> None:
     """Per channel, every tick:
 
@@ -2246,9 +2359,14 @@ async def _prewarm_channel(ch: Channel) -> None:
     try:
         pl0 = await _channel_media(ch.id, ch.variants[0].origin_uri, fresh=True)
     except Exception as exc:  # noqa: BLE001
-        log.debug("prewarm origin fetch failed ch=%s v0: %s", ch.id, exc)
+        if time.monotonic() - _origin_warned.get(ch.id, -60.0) >= 60:
+            _origin_warned[ch.id] = time.monotonic()
+            log.warning("ch=%s: the origin can't be read, so no ad breaks or overlays: %s",
+                        ch.id, str(exc) or type(exc).__name__)
         return
-    for b in tracker.ingest(await _ad_playlist(ch, tracker, pl0)):
+    changed = tracker.ingest(await _ad_playlist(ch, tracker, pl0))
+    _ad_read[ch.id] = datetime.now(timezone.utc)
+    for b in changed:
         db.upsert_ad_break(ch.id, b)
         await _broadcast({"type": "ad_break", "channel_id": ch.id, "ad_break": b.to_dict()})
     origin_edge = _live_edge_pdt(pl0)
@@ -2295,16 +2413,23 @@ async def _prewarm_loop() -> None:
 
     async def one(ch: Channel) -> None:
         try:
-            await _prewarm_channel(ch)
+            # Never for ever: a check that hangs would stop detection on this channel.
+            await asyncio.wait_for(_prewarm_channel(ch), PREWARM_LIMIT)
         except Exception as exc:  # noqa: BLE001
-            log.warning("prewarm failed ch=%s: %s", ch.id, exc)
+            log.warning("prewarm failed ch=%s: %s", ch.id, str(exc) or type(exc).__name__)
 
     try:
         while True:
             running = {cid: t for cid, t in running.items() if not t.done()}
             for ch in store.list_channels():
-                if ch.status == "active" and ch.variants and ch.id not in running:
+                if ch.status != "active" or not ch.variants:
+                    continue
+                if ch.id not in running:
                     running[ch.id] = asyncio.create_task(one(ch))
+                try:
+                    await _watch_ad_reading(ch)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("ch=%s: %s", ch.id, exc)
             await asyncio.sleep(config.PREWARM_INTERVAL)
     finally:
         for t in running.values():
@@ -2356,6 +2481,8 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
     ch = store.get_channel(channel_id)
     if not ch or variant_index >= len(ch.variants):
         raise HTTPException(404, "variant not found")
+    if ch.status == "stopped":
+        return _ended(channel_id, variant_index)
     variant = ch.variants[variant_index]
 
     try:
@@ -2437,6 +2564,8 @@ async def serve_child(channel_id: str, session_id: str, variant_index: int):
 
     await _drain_alerts()
     text = manifest.render_media(out)
+    if ch.status == "active":     # (it may have been stopped while this was being made)
+        _last_served[(channel_id, variant_index)] = (time.monotonic(), text)
     # Overlaid segment URLs carry the viewer's session so each delivery can be
     # counted per viewer (impressions); origin segments are untouched.
     prefix = f"{config.PUBLIC_PATH}/segment/"
@@ -2593,6 +2722,12 @@ async def health(response: Response):
         "detail": ("unknown" if free_mb is None
                    else f"{free_mb:.0f} MB free (floor {config.MIN_FREE_DISK_MB} MB)"),
     }
+
+    # Not required: an origin that is down is not a fault of this service.
+    unread = [c.name for c in store.list_channels() if _ads_unread(c)]
+    checks["ad_breaks"] = {"ok": not unread, "required": False,
+                           "detail": "not read for: " + ", ".join(unread) if unread
+                           else "read on every active channel"}
 
     degraded = sorted(k for k, c in checks.items() if c["required"] and not c["ok"])
     if degraded:

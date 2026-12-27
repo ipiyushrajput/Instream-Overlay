@@ -27,7 +27,8 @@ export const AS_RUN_FILTERS = [
 const NOTE = { delayed: "Delayed", rescheduled: "Moved back", ended_early: "Cut short", replay: "Replay", dropped: "Dropped" };
 const SEVERITY = { error: "chip-pink", warning: "chip-violet", info: "chip-neutral" };
 const KIND = { skip: "Missed segment", not_aired: "Never aired", dropped: "Dropped", cut_short: "Cut short",
-               transcode_failed: "Transcode failed" };
+               transcode_failed: "Transcode failed", channel_stopped: "Channel stopped",
+               channel_started: "Channel started", ads_unread: "Ad breaks not read" };
 
 export function fmtDuration(s) {
   if (s == null) return "-";

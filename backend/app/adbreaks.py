@@ -520,9 +520,19 @@ class BreakTracker:
     def _start(self, t: datetime, seg) -> None:
         """First segment ever: pick up a break the database says was under way."""
         self._joined_at = t
-        cont = any(m.kind == "cont" for tag in seg.tags for m in parse_markers(tag))
+        conts = [m for tag in seg.tags for m in parse_markers(tag) if m.kind == "cont"]
+        cont = bool(conts)
+
+        def goes_on(b: AdBreak) -> bool:
+            """Whether the CONT here can be about ``b``, an open break past its limit. It is
+            another one when its count says so, or when much time went by unwatched."""
+            began = [t - timedelta(seconds=m.elapsed) for m in conts if m.elapsed is not None]
+            if began:
+                return any(abs(x - b.start) <= _NEAR for x in began)
+            return cont and t - b.start <= timedelta(minutes=30)
+
         for b in reversed(self.breaks):
-            if b.start < t - timedelta(seconds=1) and (b.effective_end() > t or (b.open and cont)):
+            if b.start < t - timedelta(seconds=1) and (b.effective_end() > t or (b.open and goes_on(b))):
                 run = _Run(b.start, Marker("out", b.source, marker_id=b.marker_id), b.first_seq)
                 run.loaded = True
                 run.planned, run.closed_by = b.planned_duration, b.closed_by

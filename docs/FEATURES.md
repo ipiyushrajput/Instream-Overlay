@@ -74,6 +74,17 @@ play the original segment. What happens to the rest of the overlay depends on it
 
 `OVERLAY_STOP_AFTER_MISS_SECONDS` changes the limit; `0` lets every overlay carry on.
 
+## Stopping and starting a channel
+
+**Stop channel** ends the channel's output for every viewer. Players that are watching play what
+is already listed and finish; new ones are refused (HTTP 410). Until it is started again, nothing
+is read, scheduled or transcoded, and **ad breaks are not detected or recorded**.
+
+**Start channel** begins a fresh output, so players have to load it again (the console does so by
+itself). An ad break already under way is picked up from its `CUE-OUT-CONT` tags.
+
+Both are listed under Tracking → Alerts with the time and the network address they came from.
+
 ## Ad breaks
 
 Every HLS ad-marker style is read: `EXT-X-CUE-OUT` / `-CONT` / `-IN`, `EXT-X-DATERANGE`
@@ -89,9 +100,12 @@ SCTE-35 payloads (base64 or hex) are decoded for durations. Discontinuities are 
   neither, it is assumed to last 10 minutes.
 - Markers are read from the first quality, or from another one if only that has them.
 
-**A break seems to be missing?** `GET /api/channels/{cid}/ad-markers` lists every ad tag of the last
+If an active channel's origin can't be read for 30 seconds, the timeline shows **Ad breaks not
+being read** and an alert is raised.
+
+**A break seems to be missing?** Check first that the channel is not stopped. Then `GET /api/channels/{cid}/ad-markers` lists every ad tag of the last
 two hours, how it was read, and the break it belongs to. A tag marked `not recognised` is a format
-the service does not know yet; it is also logged once.
+the service does not know yet; it is also logged once. An empty list comes with a `note` saying why.
 
 With **Keep overlays out of ad breaks** on (default, per channel):
 

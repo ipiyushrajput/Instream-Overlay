@@ -33,6 +33,7 @@ export default function ChannelConsole() {
   const [tab, setTab] = useState("live");
   const [breaks, setBreaks] = useState([]);
   const wsRef = useRef(null);
+  const openedAt = useRef(Date.now());
 
   const outputUrl = api.masterUrl(id);
 
@@ -86,6 +87,8 @@ export default function ChannelConsole() {
           pushLog(`${m.overlay?.overlay_type} dropped${h ? `: ${humanize(h.reason)}` : ""}`);
           refreshOverlays();
         }
+        else if (m.type === "channel_stopped" || m.type === "channel_started")
+          api.getChannel(id).then(setChannel).catch(() => {});
         else if (m.type === "alert") pushLog(`alert: ${humanize(m.alert.message)}`);
         else if (m.type === "ad_break") {
           const b = m.ad_break;
@@ -99,6 +102,7 @@ export default function ChannelConsole() {
   }, [id]);
 
   async function stop() {
+    if (!window.confirm("Stop this channel? Its output ends for every viewer.")) return;
     const ch = await api.stopChannel(id).catch(() => null);
     if (ch) setChannel(ch);
   }
@@ -132,8 +136,8 @@ export default function ChannelConsole() {
         status={<LiveChip label={stopped ? "Stopped" : (liveOn ? "Live" : "Idle")} live={liveOn} />}
         actions={<>
           {stopped
-            ? <button className="btn-primary btn-sm" onClick={start}>Start ingestion</button>
-            : <button className="btn-ghost btn-sm" onClick={stop}>Stop ingestion</button>}
+            ? <button className="btn-primary btn-sm" onClick={start}>Start channel</button>
+            : <button className="btn-ghost btn-sm" onClick={stop}>Stop channel</button>}
           <button className="btn-ghost btn-sm text-pink-600" onClick={del}>Delete</button>
         </>}
       />
@@ -165,7 +169,9 @@ export default function ChannelConsole() {
             <CardHeader title="Output"
                         actions={<a className="btn-quiet" href={outputUrl} target="_blank" rel="noreferrer">Open ↗</a>} />
             <div className="space-y-3 px-5 pb-4">
-              <Player src={outputUrl} onError={() => {}} onClock={setPlayheadPdt} />
+              {stopped
+                ? <div className="flex aspect-video w-full items-center justify-center rounded-tile bg-night text-small text-white/70">Stopped</div>
+                : <Player src={outputUrl} onError={() => {}} onClock={setPlayheadPdt} />}
               <div className="flex items-center gap-2">
                 <p className="evidence min-w-0 flex-1 truncate" title={outputUrl}>{outputUrl}</p>
                 <CopyButton text={outputUrl} />
@@ -180,6 +186,9 @@ export default function ChannelConsole() {
           bufferSeconds={(status?.buffer_segments || 0) * (status?.target_duration || 6)}
           overlays={overlays}
           adBreaks={breaks}
+          stopped={stopped}
+          adsUnread={!stopped && (status?.ad_breaks_read === false
+            || Date.now() - (status?._at || openedAt.current) > 30000)}
         />
 
         {status && (

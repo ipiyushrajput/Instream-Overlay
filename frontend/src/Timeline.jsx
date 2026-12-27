@@ -25,7 +25,7 @@ function markStyle(p, lane) {
   return { left: `${p}%`, top, transform: "translateX(-50%)" };
 }
 
-export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, overlays = [], adBreaks = [] }) {
+export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, overlays = [], adBreaks = [], stopped = false, adsUnread = false }) {
   const phRef = useRef({ val: null, at: 0 });
   const liveRef = useRef({ val: null, at: 0 });
   const [, setTick] = useState(0);
@@ -52,10 +52,18 @@ export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, 
   let estimated = false;
   if (phNow == null && liveNow != null) { phNow = liveNow - (bufferSeconds + 6) * 1000; estimated = true; }
 
+  if (stopped) {
+    return (
+      <Card>
+        <CardHeader title="Live timeline" subtitle="Stopped" />
+      </Card>
+    );
+  }
+  const unread = adsUnread && <span className="chip-pink">Ad breaks not being read</span>;
   if (phNow == null && liveNow == null) {
     return (
       <Card>
-        <CardHeader title="Live timeline" subtitle="Waiting for the player…" />
+        <CardHeader title="Live timeline" subtitle="Waiting for the player…" actions={unread} />
       </Card>
     );
   }
@@ -110,6 +118,7 @@ export default function Timeline({ playheadPdt, liveEdgePdt, bufferSeconds = 0, 
               <span>behind live <b className="font-mono font-semibold tabular-nums text-ink">{fmtDur(behindLive)}</b></span>
             )}
             {estimated && <span className="text-violet-500">· estimated</span>}
+            {unread}
             {inAd && <span className="chip-pink">in ad break</span>}
           </div>
         }
