@@ -21,7 +21,7 @@ export default function OverlayControls({ channelId, playheadPdt, onChange, onLo
   const [assetId, setAssetId] = useState(null);
   const [opts, setOpts] = useState(defaultOptions("lband"));
   const [mode, setMode] = useState("after");
-  const [afterS, setAfterS] = useState(20);
+  const [afterS, setAfterS] = useState(40);
   const [exact, setExact] = useState("");
   const [picked, setPicked] = useState(null);      // {seq, pdt}
   const [pickOffset, setPickOffset] = useState(0);
